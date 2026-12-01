@@ -10,7 +10,7 @@ rom.cfg
 launcher-window.ini
 rom.cfg.tmp
 diagnostics/
-Music/
+/Music/
 kong-record.dat*
 *.apk
 *.idsig
