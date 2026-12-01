@@ -4,7 +4,7 @@ Lanzador para Windows x64 de Donkey Kong para NES con la interfaz de Arcade Bros
 
 ## Probar en Windows
 
-1. Abre `build/Release/ArcadeKongRecomp.exe`.
+1. Abre `ArcadeKongRecomp.exe` en la carpeta extraída o en `build/Release` si compilaste el código.
 2. En **Cargar ROM**, elige tu copia `.nes`. El lanzador guarda la ruta y reproduce la música original del título con el volumen general del juego.
 3. Elige **1 jugador** o **2 jugadores**, seguido de **Modo Estándar** o **Modo Arcade**. Mientras se inicia la partida, el lanzador muestra un breve contexto sobre Pauline y reproduce la melodía original de la ROM con el volumen general del juego.
 
@@ -35,3 +35,7 @@ CMake prepara copias de las dependencias bajo `build/d` y aplica los parches de 
 ## Música de fondo
 
 El ajuste de audio reproduce **Overworld Theme** de Louswan, incluida bajo CC0 1.0. La pista espera la fanfarria del nivel y se silencia durante Game Over. Para usar tu propia pista en Windows, coloca `stage1.m4a` en la carpeta `Music` junto al ejecutable si lo abres desde el Explorador. [Pista y licencia](https://opengameart.org/content/overworld-theme-0)
+
+## Paquetes de prueba
+
+En Windows, ejecuta `tools/crear_zip.ps1` después de compilar Release. Extrae la carpeta completa y abre `ArcadeKongRecomp.exe`.
