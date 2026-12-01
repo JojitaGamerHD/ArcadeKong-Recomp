@@ -1,0 +1,496 @@
+#include "smooth_host.h"
+#include "cyc_settings.h"
+#include "cyc_core.h"
+#include "cyc_host_extras.h"
+#include "cyc_render.h"
+#include "music.h"
+#include "kong_records.h"
+#include "native_menu.h"
+#include "native_mode.h"
+#include "player_colors.h"
+#include "smooth_video.h"
+#include <string.h>
+
+enum {
+    WIDTH = 256, HEIGHT = 240, PIXELS = WIDTH * HEIGHT,
+    MARIO_OWNER = 1, PAULINE_FIRST_SLOT = 58, PAULINE_OWNER = 17,
+    SHADOW_X = ARCADE_SPRITE_SHADOW_X, SHADOW_Y = ARCADE_SPRITE_SHADOW_Y
+};
+static bool outlines, shadows, playfield;
+static unsigned shadow_level = 60;
+static uint32_t background_rgb = CYC_DEFAULT_GAME_BACKGROUND_RGB;
+static uint32_t picture[PIXELS];
+static uint8_t text_tiles[PIXELS];
+static bool intro_pending;
+static ArcadeVideoStats stats;
+static int music_enabled, music_volume;
+static unsigned music_course;
+static bool music_ready;
+static uint64_t rendered_generation;
+static uint32_t rendered_colors[3];
+static unsigned rendered_enabled, rendered_shadow;
+static uint32_t rendered_background;
+static bool rendered_outlines;
+static bool interpolation, previous_valid, motion_valid, layers_valid;
+static unsigned video_part, video_parts, video_scale;
+static uint8_t previous_oam[256], previous_owner[64], interpolation_hud[PIXELS];
+static uint32_t interpolation_bg[PIXELS];
+static ArcadeSmoothFrame motion_source, motion_target;
+
+static bool visible_sprite(const uint8_t *sprite)
+{
+    return sprite[0] < HEIGHT - 1;
+}
+
+static void capture_motion(void)
+{
+    motion_valid = layers_valid = false;
+    if (!interpolation || !playfield) {
+        previous_valid = false;
+        return;
+    }
+
+    const uint8_t *oam = cyc_render_oam();
+    uint8_t owner[64];
+    int dx[ARCADE_SMOOTH_GROUPS + 1] = {0}, dy[ARCADE_SMOOTH_GROUPS + 1] = {0};
+    bool seen[ARCADE_SMOOTH_GROUPS + 1] = {0}, changed[ARCADE_SMOOTH_GROUPS + 1] = {0};
+    for (unsigned slot = 0; slot < 64; ++slot) {
+        const uint8_t *a = previous_oam + slot * 4;
+        const uint8_t *b = oam + slot * 4;
+        const unsigned group = cyc_render_sprite_owner(slot);
+        owner[slot] = group <= ARCADE_SMOOTH_GROUPS ? (uint8_t)group : 0;
+        if (!previous_valid || !owner[slot]) continue;
+        if (group != previous_owner[slot] || visible_sprite(a) != visible_sprite(b)) {
+            changed[group] = changed[previous_owner[slot]] = true;
+            continue;
+        }
+        if (!visible_sprite(b)) continue;
+        const int x = (int)b[3] - a[3], y = (int)b[0] - a[0];
+        if (a[1] != b[1] || a[2] != b[2] || x < -4 || x > 4 || y < -6 || y > 6 ||
+            (seen[group] && (dx[group] != x || dy[group] != y)))
+            changed[group] = true;
+        seen[group] = true;
+        dx[group] = x;
+        dy[group] = y;
+    }
+    previous_valid = true;
+    memcpy(previous_oam, oam, sizeof(previous_oam));
+    memcpy(previous_owner, owner, sizeof(previous_owner));
+
+    bool moving = false;
+    for (unsigned group = 1; group <= ARCADE_SMOOTH_GROUPS; ++group)
+        moving |= seen[group] && !changed[group] && (dx[group] || dy[group]);
+    if (!moving || !cyc_render_background(motion_source.background)) return;
+
+    memcpy(motion_source.oam, oam, sizeof(motion_source.oam));
+    memcpy(motion_target.oam, oam, sizeof(motion_target.oam));
+    memcpy(motion_source.group, owner, sizeof(owner));
+    memcpy(motion_target.group, owner, sizeof(owner));
+    memset(motion_source.group_active, 1, sizeof(motion_source.group_active));
+    memset(motion_target.group_active, 1, sizeof(motion_target.group_active));
+    for (unsigned group = 1; group <= ARCADE_SMOOTH_GROUPS; ++group) {
+        motion_target.group_x[group] = changed[group] ? 0 : (int16_t)dx[group];
+        motion_target.group_y[group] = changed[group] ? 0 : (int16_t)dy[group];
+    }
+    memcpy(motion_source.native, cyc_frame_argb(), sizeof(motion_source.native));
+    memcpy(motion_source.bg_opaque, cyc_frame_bg_opaque(), sizeof(motion_source.bg_opaque));
+    for (unsigned i = 0; i < sizeof(motion_source.chr); ++i)
+        motion_source.chr[i] = cyc_render_chr((uint16_t)i);
+    for (int i = 0; i < 32; ++i) motion_source.palette[i] = cyc_render_color(i);
+    for (int y = 0; y < HEIGHT; ++y) {
+        motion_source.mask[y] = cyc_render_line_mask(y);
+        motion_source.sprite_table[y] = cyc_render_line_sprite_table(y);
+        motion_source.sprite16[y] = (uint8_t)cyc_render_line_sprite16(y);
+    }
+    motion_source.eligible = motion_target.eligible = 1;
+    motion_source.native_valid = 0;
+    motion_source.color_enabled = 0;
+    motion_source.backdrop = motion_source.shadow_backdrop = NULL;
+    int w, h;
+    const uint32_t *check = arcade_smooth_render_pair(&motion_source, &motion_target, 0, 1, &w, &h);
+    motion_valid = check && !memcmp(check, motion_source.native, sizeof(motion_source.native));
+    motion_source.native_valid = 1;
+    if (motion_valid) ++stats.pairs;
+    else if (check) ++stats.reconstruction_mismatch;
+}
+
+static unsigned sprite_owner(unsigned slot, const uint8_t entry[4], void *context)
+{
+    (void)context;
+    if (kong_mario_sprite(slot, entry)) return MARIO_OWNER;
+    // Pauline's six OAM entries cross the usual four-slot groups.
+    if (slot >= PAULINE_FIRST_SLOT) return PAULINE_OWNER;
+    return 2 + slot / 4;
+}
+
+static void capture_mario_preview(void)
+{
+    const uint8_t *oam = cyc_render_oam();
+    const uint8_t *sprites = cyc_render_sprite_pixels();
+    if (!sprites || !kong_mario_sprite(0, oam)) return;
+
+    int left = WIDTH, top = HEIGHT, right = 0, bottom = 0;
+    for (unsigned slot = 0; slot < 4; ++slot) {
+        const uint8_t *sprite = oam + slot * 4;
+        if (cyc_render_sprite_owner(slot) != MARIO_OWNER) continue;
+        const int y = sprite[0] + 1;
+        const int x = sprite[3];
+        if (x < left) left = x;
+        if (y < top) top = y;
+        if (x + 8 > right) right = x + 8;
+        if (y + 8 > bottom) bottom = y + 8;
+    }
+    if (right > WIDTH) right = WIDTH;
+    if (bottom > HEIGHT) bottom = HEIGHT;
+    const int width = right - left, height = bottom - top;
+    if (width <= 0 || height <= 0 || width > 32 || height > 32) return;
+    uint8_t indices[32 * 32] = {0};
+    for (int row = 0; row < height; ++row) {
+        for (int col = 0; col < width; ++col) {
+            const uint8_t pixel = sprites[(top + row) * WIDTH + left + col];
+            if ((pixel >> 2) == MARIO_OWNER)
+                indices[row * width + col] = pixel & 3;
+        }
+    }
+    arcade_colors_capture_preview(indices, width, height);
+}
+
+void arcade_video_init(void)
+{
+    memset(&stats, 0, sizeof(stats));
+    playfield = false;
+    intro_pending = arcade_menu_mode() != ARCADE_MODE_NONE;
+    previous_valid = motion_valid = layers_valid = false;
+    video_part = 0;
+    video_parts = video_scale = 1;
+    cyc_render_capture_background(interpolation);
+    rendered_generation = UINT64_MAX;
+    cyc_render_set_sprite_owners(sprite_owner, NULL);
+}
+
+static bool first_stage_visible(void)
+{
+    // Match the bottom girder and confirm it was rendered. The game loads
+    // the nametable during its blackout, before enabling the background.
+    enum { GIRDER_TILE_ADDRESS = 0x2363, GIRDER_TILE = 0x30, GIRDER_X = 24, GIRDER_Y = 221 };
+    return cyc_render_nametable(GIRDER_TILE_ADDRESS) == GIRDER_TILE &&
+           cyc_frame_bg_opaque()[GIRDER_Y * WIDTH + GIRDER_X];
+}
+
+void arcade_video_frame(void)
+{
+    ++stats.frames;
+    if (kong_title_cursor() >= 0) {
+        playfield = false;
+    } else if ((intro_pending && first_stage_visible()) ||
+               kong_mario_sprite(0, cyc_ppu_oam())) {
+        playfield = true;
+        intro_pending = false;
+    }
+    if (playfield) capture_mario_preview();
+    capture_motion();
+}
+
+void arcade_video_set_outlines(bool enabled) { outlines = enabled; }
+void arcade_video_set_shadows(bool enabled, unsigned level)
+{
+    shadows = enabled;
+    shadow_level = level > 100 ? 100 : level;
+}
+void arcade_video_set_background_color(uint32_t rgb) { background_rgb = rgb & 0xFFFFFF; }
+bool arcade_video_intro_visible(void) { return intro_pending; }
+void arcade_video_set_interpolation(bool enabled)
+{
+    if (interpolation == enabled) return;
+    interpolation = enabled;
+    previous_valid = motion_valid = false;
+    cyc_render_capture_background(enabled);
+}
+
+void arcade_video_phase(void *ctx, unsigned numerator, unsigned denominator)
+{
+    (void)ctx;
+    video_part = numerator;
+    video_parts = denominator;
+}
+
+unsigned arcade_video_scale(void *ctx)
+{
+    (void)ctx;
+    return video_scale;
+}
+void arcade_video_stats(ArcadeVideoStats *out) { *out = stats; }
+
+static uint32_t darken(uint32_t rgb, unsigned factor)
+{
+    const unsigned r = ((rgb >> 16) & 255) * factor / 100;
+    const unsigned g = ((rgb >> 8) & 255) * factor / 100;
+    const unsigned b = (rgb & 255) * factor / 100;
+    return 0xFF000000 | (r << 16) | (g << 8) | b;
+}
+
+static bool opaque_at(const uint8_t *tiles, const uint8_t *sprites, int index)
+{
+    return tiles[index] || (sprites[index] & 3);
+}
+
+static bool is_outline(const uint8_t *tiles, const uint8_t *sprites, int x, int y)
+{
+    const int i = y * WIDTH + x;
+    return (x > 0 && opaque_at(tiles, sprites, i - 1)) ||
+           (x + 1 < WIDTH && opaque_at(tiles, sprites, i + 1)) ||
+           (y > 0 && opaque_at(tiles, sprites, i - WIDTH)) ||
+           (y + 1 < HEIGHT && opaque_at(tiles, sprites, i + WIDTH));
+}
+
+static bool higher_sprite_at(const uint8_t *sprites, int index, unsigned owner)
+{
+    const unsigned other = sprites[index];
+    return (other & 3) && (other >> 2) < owner;
+}
+
+static bool sprite_contact(const uint8_t *sprites, int x, int y, unsigned owner)
+{
+    const int i = y * WIDTH + x;
+    return (x > 0 && higher_sprite_at(sprites, i - 1, owner)) ||
+           (x + 1 < WIDTH && higher_sprite_at(sprites, i + 1, owner)) ||
+           (y > 0 && higher_sprite_at(sprites, i - WIDTH, owner)) ||
+           (y + 1 < HEIGHT && higher_sprite_at(sprites, i + WIDTH, owner));
+}
+
+static const uint32_t *intro_picture(int *width, int *height)
+{
+    for (int i = 0; i < PIXELS; ++i) picture[i] = 0xFF000000;
+    *width = WIDTH;
+    *height = HEIGHT;
+    return picture;
+}
+
+static bool is_text_tile(uint16_t address, uint8_t tile)
+{
+    // Font and bonus/lives/level glyphs. The score headers use separate tiles
+    // in the score row, including the player-I marker and TOP.
+    if (tile <= 0x2F && tile != 0x24) return true;
+    return (address & 0x03E0) == 0x60 &&
+           (tile == 0xFF || (tile >= 0xD0 && tile <= 0xD2));
+}
+
+static void capture_text_tiles(void)
+{
+    const CycLine *lines = cyc_frame_lines();
+    memset(text_tiles, 0, sizeof(text_tiles));
+    for (int y = 0; y < HEIGHT; ++y) {
+        const unsigned row = lines[y].v & 0x03E0;
+        const unsigned mask = lines[y].mask;
+        if (!(mask & 8) || row >= 960) continue;
+        const unsigned page = 0x2000 | (lines[y].v & 0x0800) | row;
+        const unsigned scroll = (unsigned)cyc_render_line_scroll_x(y);
+        for (unsigned x = (mask & 2) ? 0 : 8; x < WIDTH;) {
+            const unsigned source_x = (x + scroll) & 511;
+            const uint16_t address = (uint16_t)(page | ((source_x & 256) << 2) | ((source_x >> 3) & 31));
+            unsigned length = 8 - (source_x & 7);
+            if (length > WIDTH - x) length = WIDTH - x;
+            if (is_text_tile(address, cyc_render_nametable(address)))
+                memset(text_tiles + y * WIDTH + x, 1, length);
+            x += length;
+        }
+    }
+}
+
+static bool shadow_caster(const uint8_t *tiles, const uint8_t *sprites, int index)
+{
+    return (sprites[index] & 3) || (tiles[index] && !text_tiles[index]);
+}
+
+static const uint32_t *present_motion(unsigned colors, const uint32_t palette[3], unsigned shade,
+                                      int *width, int *height)
+{
+    if (!motion_valid || !video_part || video_parts < 2 || video_parts > 3) return NULL;
+    motion_source.color_enabled = colors;
+    if (colors) memcpy(motion_source.player_colors[0], palette, 3 * sizeof(*palette));
+    if ((outlines || shade) && !layers_valid) {
+        const uint8_t *tiles = motion_source.bg_opaque;
+        const uint32_t background = 0xFF000000 | background_rgb;
+        const uint32_t shadow = darken(background, 100 - shade * 78 / 100);
+        capture_text_tiles();
+        for (int y = 0; y < HEIGHT; ++y) {
+            for (int x = 0; x < WIDTH; ++x) {
+                const int i = y * WIDTH + x;
+                interpolation_hud[i] = text_tiles[i] && tiles[i] ? ARCADE_HUD_CONTENT : 0;
+                const bool edge = (x > 0 && tiles[i-1]) || (x+1 < WIDTH && tiles[i+1]) ||
+                    (y > 0 && tiles[i-WIDTH]) || (y+1 < HEIGHT && tiles[i+WIDTH]);
+                const int caster = i - SHADOW_Y * WIDTH - SHADOW_X;
+                if (outlines && !text_tiles[i] && edge) interpolation_bg[i] = 0xFF000000;
+                else if (shade && x >= SHADOW_X && y >= SHADOW_Y && tiles[caster] && !text_tiles[caster])
+                    interpolation_bg[i] = shadow;
+                else interpolation_bg[i] = background;
+            }
+        }
+        layers_valid = true;
+    }
+    motion_source.backdrop = outlines ? interpolation_bg : NULL;
+    motion_source.shadow_backdrop = shade ? interpolation_bg : NULL;
+    motion_source.backdrop_hud = interpolation_hud;
+    motion_source.backdrop_terrain = motion_source.bg_opaque;
+    motion_source.shadow_core = darken(0xFF000000 | background_rgb, 100 - shade * 78 / 100);
+    const uint32_t *out = arcade_smooth_render_pair(&motion_source, &motion_target,
+        video_part, video_parts, width, height);
+    if (out) {
+        video_scale = (unsigned)*width / WIDTH;
+        ++stats.rendered;
+    } else ++stats.native_fallback;
+    return out;
+}
+
+const uint32_t *arcade_video_present(void *ctx, int *width, int *height)
+{
+    (void)ctx;
+    video_scale = 1;
+    if (intro_pending) return intro_picture(width, height);
+    if (!playfield) return NULL;
+    uint32_t palette[3];
+    const unsigned use_palette = arcade_colors_current(palette);
+    const unsigned shade = shadows ? shadow_level : 0;
+    const uint32_t *motion = present_motion(use_palette, palette, shade, width, height);
+    if (motion) return motion;
+    if (!outlines && !shade && !use_palette) return NULL;
+    const uint8_t *sprites = cyc_render_sprite_pixels();
+    if (!sprites) return NULL;
+
+    *width = WIDTH;
+    *height = HEIGHT;
+    const uint64_t generation = cyc_render_generation();
+    if (rendered_generation == generation && rendered_enabled == use_palette &&
+        rendered_shadow == shade && rendered_outlines == outlines &&
+        rendered_background == background_rgb &&
+        !memcmp(rendered_colors, palette, sizeof(palette))) return picture;
+
+    if (outlines || shade) capture_text_tiles();
+    const uint8_t *tiles = cyc_frame_bg_opaque();
+    const uint32_t *native = cyc_frame_argb();
+    const uint32_t background = 0xFF000000 | background_rgb;
+    const uint32_t shadow = darken(background, 100 - shade * 78 / 100);
+    for (int y = 0; y < HEIGHT; ++y) {
+        const uint8_t mask = cyc_render_line_mask(y);
+        for (int x = 0; x < WIDTH; ++x) {
+            const int i = y * WIDTH + x;
+            const unsigned pixel = sprites[i];
+            const unsigned owner = pixel >> 2;
+            if (use_palette && owner == MARIO_OWNER && (pixel & 3))
+                picture[i] = palette[(pixel & 3) - 1];
+            else if (outlines && !text_tiles[i] && (mask & 0x10) &&
+                     (tiles[i] || (pixel & 3)) &&
+                     sprite_contact(sprites, x, y, (pixel & 3) ? owner : 64))
+                picture[i] = 0xFF000000;
+            else if (!(mask & 8) || opaque_at(tiles, sprites, i) || (!outlines && !shade))
+                picture[i] = native[i];
+            else if (outlines && is_outline(tiles, sprites, x, y))
+                picture[i] = 0xFF000000;
+            else if (shade && !text_tiles[i] && x >= SHADOW_X && y >= SHADOW_Y &&
+                     shadow_caster(tiles, sprites, i - SHADOW_Y * WIDTH - SHADOW_X))
+                picture[i] = shadow;
+            else
+                picture[i] = background;
+        }
+    }
+    rendered_generation = generation;
+    rendered_enabled = use_palette;
+    rendered_shadow = shade;
+    rendered_outlines = outlines;
+    rendered_background = background_rgb;
+    memcpy(rendered_colors, palette, sizeof(palette));
+    return picture;
+}
+
+static void power_on(void *ctx)
+{
+    (void)ctx;
+    arcade_video_init();
+    kong_records_begin();
+    arcade_music_reset();
+    arcade_music_load_default();
+    music_course = 0;
+    music_ready = false;
+}
+
+static void update_level_music(bool frame_begin)
+{
+    const uint8_t *ram = cyc_cpu_ram();
+    const unsigned course = ram[0x53] ? ((unsigned)ram[0x54] << 8) | ram[0x53] : 0;
+    if (course != music_course) {
+        music_course = course;
+        music_ready = false;
+        arcade_music_reset();
+    }
+    // $59 admits active play after the stage introduction, $F3 sequences its
+    // native fanfare. Bit 7 of Mario's status is set during his death.
+    const bool game_over = !ram[0x55] && (ram[0x5e] & 0x80);
+    const bool ready = playfield && course && ram[0x59] && !ram[0xf3] &&
+                       !ram[0x58] && !game_over && kong_title_cursor() < 0;
+    if (frame_begin || !ready) music_ready = ready;
+}
+
+static void begin_frame(void *ctx)
+{
+    (void)ctx;
+    update_level_music(true);
+}
+
+static void finish_frame(void *ctx)
+{
+    (void)ctx;
+    arcade_video_frame();
+    kong_records_frame();
+    update_level_music(false);
+}
+
+static void music_options(void *ctx, int enabled, int volume)
+{
+    (void)ctx;
+    music_enabled = enabled;
+    music_volume = volume;
+}
+
+static void music_mix(void *ctx, int16_t *samples, size_t count)
+{
+    (void)ctx;
+    if (music_ready) arcade_music_mix(samples, count, music_enabled, music_volume);
+}
+
+static const RecompRuntimeUiItem colors[] = {
+    {.key="arcade.color.enabled", .section="Colores", .label="Personalizar Mario",
+      .type=RECOMP_RUNTIME_UI_BOOL, .minimum=0, .maximum=1, .step=1},
+    {.key="arcade.color.mario", .section="Colores", .label="Mario", .type=RECOMP_RUNTIME_UI_PALETTE},
+    {.key="arcade.color.slot", .section="Colores", .label="Preset (1-8)",
+      .type=RECOMP_RUNTIME_UI_INT, .minimum=1, .maximum=8, .step=1},
+    {.key="arcade.color.store", .section="Colores", .label="Guardar preset", .type=RECOMP_RUNTIME_UI_ACTION},
+    {.key="arcade.color.load", .section="Colores", .label="Cargar preset", .type=RECOMP_RUNTIME_UI_ACTION},
+    {.key="arcade.color.reset", .section="Colores", .label="Restaurar colores", .type=RECOMP_RUNTIME_UI_ACTION},
+};
+static const RecompRuntimeUiCallbacks color_callbacks = {
+    .run_action = arcade_colors_action,
+    .get_value = arcade_colors_get,
+    .set_value = arcade_colors_set,
+    .get_text = arcade_colors_get_text,
+    .set_text = arcade_colors_set_text,
+    .get_color_preview = arcade_colors_preview,
+    .get_palette = arcade_colors_get_palette,
+    .set_palette = arcade_colors_set_palette,
+};
+static const CycHostExtras extras = {
+    .present = arcade_video_present,
+    .present_phase = arcade_video_phase,
+    .present_scale = arcade_video_scale,
+    .power_on = power_on,
+    .frame_begin = begin_frame,
+    .frame_end = finish_frame,
+    .menu_items = colors,
+    .menu_item_count = sizeof(colors) / sizeof(colors[0]),
+    .menu_callbacks = &color_callbacks,
+    .load_setting = arcade_colors_load,
+    .save_settings = arcade_colors_save,
+    .audio_rate = 48000,
+    .audio_mix = music_mix,
+    .audio_mix_options = music_options,
+};
+const CycHostExtras *cyc_host_extras(void) { return &extras; }

@@ -1,0 +1,3519 @@
+diff --git a/runner/cyc/cyc.cmake b/runner/cyc/cyc.cmake
+index 322602c..f8a8b88 100644
+--- a/runner/cyc/cyc.cmake
++++ b/runner/cyc/cyc.cmake
+@@ -123,10 +123,12 @@ function(nesrecomp_cyc_enable_sdl target)
+             unset(SDL2_DIR)
+         endif()
+     endif()
+-    find_package(SDL2 CONFIG QUIET)
+-    if(NOT SDL2_FOUND)
+-        message(STATUS "${target}: SDL2 not found, building headless only")
+-        return()
++    if(NOT TARGET SDL2::SDL2)
++        find_package(SDL2 CONFIG QUIET)
++        if(NOT SDL2_FOUND)
++            message(STATUS "${target}: SDL2 not found, building headless only")
++            return()
++        endif()
+     endif()
+     target_sources(${target} PRIVATE ${NESRECOMP_CYC_DIR}/cyc_sdl.c ${NESRECOMP_CYC_DIR}/cyc_input.c
+         ${NESRECOMP_CYC_DIR}/cyc_settings.c ${NESRECOMP_CYC_DIR}/cyc_tcp.c)
+diff --git a/runner/cyc/cyc_frame_pacing.h b/runner/cyc/cyc_frame_pacing.h
+index 3c8aa67..254f9dd 100644
+--- a/runner/cyc/cyc_frame_pacing.h
++++ b/runner/cyc/cyc_frame_pacing.h
+@@ -13,3 +13,13 @@ static inline bool cyc_frame_present_due(uint64_t now, uint64_t next,
+     return unpaced || !synced || now < next || now - next < period ||
+            now - shown >= 6 * period;
+ }
++
++/* Spend the remaining guest time on an extra picture only if its midpoint
++ * and estimated rendering cost still fit before the next NES step. */
++static inline bool cyc_extra_present_fits(uint64_t now, uint64_t midpoint,
++                                          uint64_t next, uint64_t cost, uint64_t margin)
++{
++    if (now > midpoint && now - midpoint > margin) return false;
++    const uint64_t start = now > midpoint ? now : midpoint;
++    return next > start && next - start > margin && cost < next - start - margin;
++}
+diff --git a/runner/cyc/cyc_host.c b/runner/cyc/cyc_host.c
+index a05b7f9..8432d56 100644
+--- a/runner/cyc/cyc_host.c
++++ b/runner/cyc/cyc_host.c
+@@ -175,6 +175,9 @@
+ #include "cyc_mod.h"
+ #include "cyc_ramview.h"
+ #include "cyc_recomp.h"
++#ifdef ARCADE_NATIVE_MENU
++#include "native_menu.h"
++#endif
+ #include "cyc_render.h"
+ #include "cyc_run.h"
+ #include "cyc_session.h"
+@@ -208,6 +211,7 @@ void cyc_sdl_option(const char *name, const char *value);
+ void cyc_sdl_present_out(const char *path, long every);
+ void cyc_sdl_image_path(const char *path);
+ #endif
++
+ #ifdef CYC_ORACLE
+ void cyc_oracle_address_report(void *file);
+ #endif
+@@ -1213,6 +1217,7 @@ session_restart:
+     save_file=offline_save_file;datach_save=offline_datach_save;
+ #endif
+ #if defined(CYC_WITH_SDL)
++arcade_session_restart:
+     /* The window: its settings, and recomp-ui's launcher where the build has it. */
+     if (!headless) {
+         int launch = cyc_sdl_prelaunch(&rom_path, fds_bios, &saved_hle, &saved_bios);
+@@ -1525,6 +1530,20 @@ session_restart:
+ #endif
+         if(result==3)result=net_error[0]?2:0;
+ #endif
++/* Arcade Bros: regresar al launcher tras cerrar la sesion. */
++if (saves_ok && result == 4) {
++    extern bool cyc_sdl_force_launcher;
++
++    cyc_sdl_force_launcher = true;
++    free(image);
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_menu_active()) {
++        arcade_menu_end_game();
++        rom_path = NULL;
++    }
++#endif
++    goto arcade_session_restart;
++}
+         return saves_ok?result:2;
+     }
+ #else
+diff --git a/runner/cyc/cyc_host_extras.h b/runner/cyc/cyc_host_extras.h
+index 6c9c768..c88ba3a 100644
+--- a/runner/cyc/cyc_host_extras.h
++++ b/runner/cyc/cyc_host_extras.h
+@@ -105,6 +105,15 @@ typedef struct CycHostExtras {
+     unsigned audio_rate;
+     void (*audio_mix)(void *ctx, int16_t *samples, size_t count);
+     void (*state_loaded)(void *ctx);
++    /* Optional project soundtrack controls, delivered before the PCM overlay. */
++    void (*audio_mix_options)(void *ctx, int music_enabled, int music_volume);
++    /* ARCADE_SMOOTH_PRESENT_V090: presentation-only subframe timing. A
++     * denominator of 1 requests the native picture (menus, pause, fast paths).
++     * A game may return a supersampled picture from present(); present_scale
++     * describes its integer sampling factor, preserving logical window/UI size.
++     * Neither callback advances the machine or modifies its input/audio. */
++    void (*present_phase)(void *ctx, unsigned numerator, unsigned denominator);
++    unsigned (*present_scale)(void *ctx);
+ } CycHostExtras;
+ 
+ const CycHostExtras *cyc_host_extras(void);
+diff --git a/runner/cyc/cyc_input.c b/runner/cyc/cyc_input.c
+index b41ed98..d84ec12 100644
+--- a/runner/cyc/cyc_input.c
++++ b/runner/cyc/cyc_input.c
+@@ -19,7 +19,13 @@ static const char *const BUTTON_LABELS[CYC_INPUT_BUTTONS] = { "A", "B", "Select"
+ static const char *const SHORTCUT_KEYS[CYC_SC_COUNT] = { "disk", "menu", "fast_forward", "screenshot", "fullscreen",
+                                                           "save_state", "load_state" };
+ static const char *const SHORTCUT_LABELS[CYC_SC_COUNT] = {
+-    "Disk (show / swap side)", "Menu", "Fast-forward (hold)", "Screenshot", "Fullscreen", "Save state", "Load state",
++    "Disco (mostrar / cambiar cara)",
++    "Menú",
++    "Avance rápido (mantener)",
++    "Captura de pantalla",
++    "Pantalla completa",
++    "Guardar estado",
++    "Cargar estado",
+ };
+ 
+ const char *cyc_button_key(int b) { return b >= 0 && b < CYC_INPUT_BUTTONS ? BUTTON_KEYS[b] : ""; }
+@@ -199,6 +205,14 @@ static bool axis_on(const CycInputFrame *f, int pad, int code, bool positive, in
+     return positive ? v >= threshold : v <= -threshold;
+ }
+ 
++static bool implicit_stick_free(const CycBindings *b, int player, int binding, int shortcut_axis)
++{
++    if (binding == shortcut_axis) return false;
++    for (int i = 0; i < CYC_INPUT_BUTTONS; ++i)
++        if (b->button[player][i].pad == binding) return false;
++    return true;
++}
++
+ /* Whether controller `pad` satisfies binding v; *mask gets the buttons it holds. */
+ static bool pad_down(const CycInputFrame *f, int pad, int v, int threshold, uint32_t *mask)
+ {
+@@ -256,17 +270,26 @@ void cyc_input_eval(const CycBindings *b, const CycInputFrame *f, CycInputState
+     uint32_t pad_taken[CYC_INPUT_MAX_PADS] = { 0 };
+     int axis_taken[CYC_INPUT_MAX_PADS] = { 0 };      /* the axis bindings a held shortcut uses */
+     for (int s = 0; s < CYC_SC_COUNT; ++s) {
++        const bool consumes = s == CYC_SC_MENU || s == CYC_SC_FULLSCREEN;
++#ifdef ARCADE_PC_BACKGROUND
++        /* Capture can share a binding with a player's existing controls. */
++        if (!consumes && s != CYC_SC_SCREENSHOT) continue;
++#else
++        if (!consumes) continue;
++#endif
+         const CycBinding *sb = &b->shortcut[s];
+         if (key_down(f, sb->key)) {
+             out->shortcut[s] = true;
+-            if (sb->key < SDL_NUM_SCANCODES) key_taken[sb->key] = true;
++            if (consumes && sb->key < SDL_NUM_SCANCODES) key_taken[sb->key] = true;
+         }
+         for (int i = 0; i < pads; ++i) {
+             uint32_t m;
+             if (sb->pad && pad_down(f, i, sb->pad, SHORTCUT_THRESHOLD, &m)) {
+                 out->shortcut[s] = true;
+-                pad_taken[i] |= m;
+-                if (CYC_PAD_IS_AXIS(sb->pad)) axis_taken[i] = sb->pad;
++                if (consumes) {
++                    pad_taken[i] |= m;
++                    if (CYC_PAD_IS_AXIS(sb->pad)) axis_taken[i] = sb->pad;
++                }
+             }
+         }
+     }
+@@ -292,10 +315,10 @@ void cyc_input_eval(const CycBindings *b, const CycInputFrame *f, CycInputState
+         }
+         if (b->source[p] != 0 && pad >= 0) {
+             /* the left stick also works the D-pad */
+-            if (axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTY, false, threshold)) bits |= 0x08;
+-            if (axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTY, true, threshold)) bits |= 0x04;
+-            if (axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTX, false, threshold)) bits |= 0x02;
+-            if (axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTX, true, threshold)) bits |= 0x01;
++            if (implicit_stick_free(b,p,CYC_PAD_AXIS(SDL_CONTROLLER_AXIS_LEFTY,0),axis_taken[pad]) && axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTY, false, threshold)) bits |= 0x08;
++            if (implicit_stick_free(b,p,CYC_PAD_AXIS(SDL_CONTROLLER_AXIS_LEFTY,1),axis_taken[pad]) && axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTY, true, threshold)) bits |= 0x04;
++            if (implicit_stick_free(b,p,CYC_PAD_AXIS(SDL_CONTROLLER_AXIS_LEFTX,0),axis_taken[pad]) && axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTX, false, threshold)) bits |= 0x02;
++            if (implicit_stick_free(b,p,CYC_PAD_AXIS(SDL_CONTROLLER_AXIS_LEFTX,1),axis_taken[pad]) && axis_on(f, pad, SDL_CONTROLLER_AXIS_LEFTX, true, threshold)) bits |= 0x01;
+         }
+         /* The NES pad cannot press opposite directions at once. */
+         if ((bits & 0x0C) == 0x0C) bits &= (uint8_t)~0x0C;
+diff --git a/runner/cyc/cyc_mod.c b/runner/cyc/cyc_mod.c
+index 8c85ce2..6e4e8c0 100644
+--- a/runner/cyc/cyc_mod.c
++++ b/runner/cyc/cyc_mod.c
+@@ -55,6 +55,25 @@ void cyc_mod_clear_rom_read_overrides(void)
+ }
+ 
+ bool cyc_background_enabled;
++CycSpriteCapture cyc_sprite_capture;
++bool cyc_sprite_enabled;
++static CycSpriteOwnerFn sprite_owner_fn;
++static void *sprite_owner_user;
++void cyc_render_sprite_reset(void) { cyc_sprite_capture_reset(&cyc_sprite_capture); }
++void cyc_render_set_sprite_owners(CycSpriteOwnerFn fn, void *user) {
++    sprite_owner_fn=fn; sprite_owner_user=user; cyc_sprite_enabled=fn!=NULL;
++    cyc_render_sprite_reset();
++}
++void cyc_render_sprite_oam_write(unsigned address) {
++    unsigned slot=(address & 255u)/4u;
++    cyc_sprite_capture.oam_owner[slot]=0;
++    if (cyc_sprite_enabled && (address & 3u)==3u && !hw_isolated) {
++        unsigned owner=sprite_owner_fn(slot,ppu.oam+slot*4u,sprite_owner_user);
++        if (owner<=CYC_SPRITE_OWNER_MAX) cyc_sprite_capture.oam_owner[slot]=(uint8_t)owner;
++    }
++}
++const uint8_t *cyc_render_sprite_pixels(void) { return cyc_sprite_enabled?cyc_sprite_capture.frame:NULL; }
++unsigned cyc_render_sprite_owner(unsigned slot) { return cyc_sprite_enabled&&slot<64?cyc_sprite_capture.oam_owner[slot]:0; }
+ uint8_t cyc_background_pipe[4];
+ static uint16_t background_frame[256*240];
+ static bool background_registered;
+@@ -74,7 +93,7 @@ static int validate_background(const uint8_t *in,int length) {
+ }
+ static int load_background(const uint8_t *in,int length) {
+     if(!validate_background(in,length))return 0;
+-    if(length){memcpy(cyc_background_pipe,in+4,4);memcpy(background_frame,in+8,sizeof background_frame);}return 1;
++    if(length){memcpy(cyc_background_pipe,in+4,4);memcpy(background_frame,in+8,sizeof background_frame);}cyc_render_sprite_reset();return 1;
+ }
+ void cyc_render_capture_background(bool enabled) {
+     if(enabled&&!background_registered){
+diff --git a/runner/cyc/cyc_render.h b/runner/cyc/cyc_render.h
+index 8a54396..41a3c27 100644
+--- a/runner/cyc/cyc_render.h
++++ b/runner/cyc/cyc_render.h
+@@ -39,6 +39,7 @@
+ #include <stdint.h>
+ 
+ #include "cyc_core.h"
++#include "cyc_sprite_capture.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -67,6 +68,18 @@ extern bool cyc_background_enabled;
+ extern uint8_t cyc_background_pipe[4];
+ void cyc_render_background_output(unsigned pixel, unsigned emphasis, bool grey);
+ 
++/* Optional, observational sprite labels captured when a complete primary OAM
++ * entry is written. The labels follow actual evaluation, occlusion and the
++ * pixel pipeline, independently of the game's interpolation eligibility. */
++typedef unsigned (*CycSpriteOwnerFn)(unsigned slot, const uint8_t entry[4], void *user);
++void cyc_render_set_sprite_owners(CycSpriteOwnerFn fn, void *user);
++void cyc_render_sprite_oam_write(unsigned address);
++void cyc_render_sprite_reset(void);
++const uint8_t *cyc_render_sprite_pixels(void); /* owner << 2 | pattern index, 0=unlabelled */
++unsigned cyc_render_sprite_owner(unsigned slot);
++extern bool cyc_sprite_enabled;
++extern CycSpriteCapture cyc_sprite_capture;
++
+ /* ---- what the frame used ---- */
+ /* The background's X at native column 0 of visible line y, 0-511 across the
+  * two nametables side by side, and its Y, 0-479 with the lower nametables'
+diff --git a/runner/cyc/cyc_sdl.c b/runner/cyc/cyc_sdl.c
+index 150a0e8..80f3745 100644
+--- a/runner/cyc/cyc_sdl.c
++++ b/runner/cyc/cyc_sdl.c
+@@ -52,6 +52,10 @@
+ #include "cyc_disk_action.h"
+ #include "cyc_fds_bios.h"
+ #include "cyc_frame_pacing.h"
++#ifdef __ANDROID__
++#include "android_display.h"
++#include "frame_performance.h"
++#endif
+ #include "cyc_host.h"
+ #include "cyc_diagnostics.h"
+ #include "cyc_host_extras.h"
+@@ -79,6 +83,24 @@
+ #include "../../common/nes_fds.h"
+ #ifdef CYC_WITH_RECOMP_UI
+ #include "cyc_ui.h"
++#ifdef ARCADE_NATIVE_MENU
++#include "arcade_frame.h"
++#include "arcade_grid.h"
++#include "cyc_arcade_aspect.h"
++#include "cyc_arcade_filter.h"
++#include "arcade_language.h"
++#ifdef __ANDROID__
++#include "cyc_arcade_filter_mask.h"
++#endif
++#if defined(__ANDROID__) || defined(ARCADE_STAGE_EFFECTS)
++#include "smooth_host.h"
++#endif
++#include "native_menu.h"
++#include "native_mode.h"
++#include "native_title_audio.h"
++#include "cyc_mod.h"
++#endif
++#include "cyc_ui_text_input.h"
+ #include "recomp_runtime_ui.h"
+ #endif
+ 
+@@ -87,6 +109,10 @@
+ #include <string.h>
+ #ifdef _WIN32
+ #include <direct.h>
++#ifdef ARCADE_PC_BACKGROUND
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#endif
+ #define make_dir(p) _mkdir(p)
+ #else
+ #include <sys/stat.h>
+@@ -118,6 +144,7 @@ static bool        s_uncapped; /* measurement pacing only; render and audio stil
+ static bool        s_pause_unfocused;
+ static char        s_image[1024];                   /* the image running (the save state slot's name) */
+ bool cyc_sdl_force_launcher;
++bool cyc_sdl_return_to_launcher;
+ #ifdef NESRECOMP_NET
+ void cyc_sdl_net_name_store(const char *name) {
+     snprintf(s_set.netplay_player_name,sizeof s_set.netplay_player_name,"%s",name&&*name?name:"Player");
+@@ -165,6 +192,13 @@ static void save_settings(void)
+         fprintf(stderr, "cannot write the settings file %s\n", s_set_path);
+ }
+ 
++#ifdef ARCADE_NATIVE_MENU
++void cyc_sdl_save_settings(void)
++{
++    save_settings();
++}
++#endif
++
+ /* A disk image, from the compiled program or the file itself. */
+ static bool looks_fds(const char *path)
+ {
+@@ -208,9 +242,17 @@ int cyc_sdl_prelaunch(const char **rom_path, const char *cli_bios, NesFdsHleAsk
+         return 2;
+     }
+ #ifdef CYC_WITH_RECOMP_UI
++    /* ARCADE_ALWAYS_SHOW_LAUNCHER_V060 */
++    /* Ignorar preferencias antiguas que omitian el launcher. */
++    s_set.skip_launcher = 0;
++
+     const char *no = getenv("NESRECOMP_NO_LAUNCHER");
+     extern bool cyc_sdl_force_launcher;
+-    if (cyc_sdl_force_launcher || (!(no && *no && *no != '0') && !s_set.skip_launcher)) {
++    if (
++#ifdef ARCADE_NATIVE_MENU
++        arcade_menu_active() ||
++#endif
++        cyc_sdl_force_launcher || (!(no && *no && *no != '0') && !s_set.skip_launcher)) {
+         cyc_sdl_force_launcher=false;
+         /* The launcher's BIOS state runs the host's own lookup (cyc_fds_bios.h);
+          * its pick comes back in s_set.fds_bios. PLAY commits the Mods
+@@ -258,9 +300,25 @@ bool cyc_sdl_error_box(const char *title, const char *text)
+ /* ---- the window ---- */
+ 
+ static SDL_Window   *s_win;
++/* ARCADE_WINDOW_APPLY_V070: preserve a manually resized/maximized window. */
++static int s_applied_window_scale;
++static int s_applied_picture_w, s_applied_picture_h;
+ static SDL_Renderer *s_ren;
+ static SDL_Texture  *s_tex;
++/* Keep the native texture resident when presenting fractional motion.
++ * Both have the same logical viewport, so a swap needs no resize. */
++static SDL_Texture  *s_picture_textures[2];
++#ifdef ARCADE_NATIVE_MENU
++static SDL_Texture  *s_sharp_tex;
++#ifdef __ANDROID__
++static SDL_Texture  *s_filter_tex;
++static int s_filter_w, s_filter_h, s_filter_kind, s_filter_intensity;
++#endif
++#endif
+ static int           s_tex_w, s_tex_h;
++/* ARCADE_SMOOTH_PRESENT_V090: upload dimensions may exceed logical pixels. */
++static unsigned      s_picture_scale = 1, s_texture_scale;
++static unsigned      s_arcade_present_part, s_arcade_present_parts = 1;
+ static bool          s_bar;          /* dev builds: the drive bar */
+ static long          s_frames_done;
+ static bool          s_running = true;
+@@ -270,6 +328,9 @@ static bool          s_have_menu;
+  * fast-forward / measurement must be able to turn blocking presents off.
+  * Older SDL builds and drivers without that control retain unsynced output. */
+ static bool s_vsync_supported, s_vsync_active;
++#ifdef __ANDROID__
++static int s_android_refresh_rate = 60;
++#endif
+ 
+ static bool renderer_vsync(bool enabled)
+ {
+@@ -283,23 +344,51 @@ static bool renderer_vsync(bool enabled)
+     return false;
+ }
+ 
++static SDL_Renderer *create_game_renderer(void)
++{
++    if (!s_win) return NULL;
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_menu_active()) {
++        /* Keep the OpenGL window flag across the handoff. SDL can recreate the
++         * native window when a renderer asks for a different graphics backend. */
++#ifdef __ANDROID__
++        const char *driver_name = "opengles2";
++#else
++        const char *driver_name = "opengl";
++#endif
++        for (int i = 0; i < SDL_GetNumRenderDrivers(); ++i) {
++            SDL_RendererInfo driver;
++            if (!SDL_GetRenderDriverInfo(i, &driver) && !strcmp(driver.name, driver_name))
++                return SDL_CreateRenderer(s_win, i, SDL_RENDERER_ACCELERATED);
++        }
++        SDL_SetError("OpenGL SDL renderer unavailable");
++        return NULL;
++    }
++#endif
++    SDL_Renderer *renderer = SDL_CreateRenderer(s_win, -1, SDL_RENDERER_ACCELERATED);
++    return renderer ? renderer : SDL_CreateRenderer(s_win, -1, SDL_RENDERER_SOFTWARE);
++}
++
+ static bool create_renderer(void)
+ {
+     s_vsync_supported = s_vsync_active = false;
+-    s_ren = s_win ? SDL_CreateRenderer(s_win, -1, SDL_RENDERER_ACCELERATED) : NULL;
+-    /* offscreen / headless video drivers have no accelerated renderer */
+-    if (s_win && !s_ren) s_ren = SDL_CreateRenderer(s_win, -1, SDL_RENDERER_SOFTWARE);
++    s_ren = create_game_renderer();
+     if (!s_ren) return false;
+ #if SDL_VERSION_ATLEAST(2, 0, 18)
+-    if (s_set.vsync && SDL_RenderSetVSync(s_ren, 1) == 0) {
++#ifdef __ANDROID__
++    /* Probe both directions even when the user starts with VSync off. */
++    const bool probe_vsync = true;
++#else
++    const bool probe_vsync = s_set.vsync;
++#endif
++    if (probe_vsync && SDL_RenderSetVSync(s_ren, 1) == 0) {
+         /* Verify both directions before creating textures or the runtime UI.
+          * A backend that cannot disable blocking must not cap fast-forward. */
+         if (SDL_RenderSetVSync(s_ren, 0) == 0) {
+             s_vsync_supported = true;
+         } else {
+             SDL_DestroyRenderer(s_ren);
+-            s_ren = SDL_CreateRenderer(s_win, -1, SDL_RENDERER_ACCELERATED);
+-            if (!s_ren) s_ren = SDL_CreateRenderer(s_win, -1, SDL_RENDERER_SOFTWARE);
++            s_ren = create_game_renderer();
+         }
+     }
+ #endif
+@@ -319,6 +408,23 @@ static uint64_t now_ms(void) { return SDL_GetTicks64(); }
+ static long     frames_done(void) { return s_frames_done; }
+ static void     request_quit(void) { s_running = false; }
+ 
++#ifdef ARCADE_PC_BACKGROUND
++/* SDL_Delay can round up by a timer tick when a shared window is occluded.
++ * The dedicated timer keeps the deadline independent of window visibility. */
++static void arcade_pc_wait_until(Uint64 target, Uint64 freq, HANDLE timer)
++{
++    const Uint64 now = SDL_GetPerformanceCounter();
++    if (timer && target > now && target - now > freq / 1600) {
++        const Uint64 sleep_ticks = target - now - freq / 2500;
++        LARGE_INTEGER relative;
++        relative.QuadPart = -(LONGLONG)(sleep_ticks * 10000000u / freq);
++        if (SetWaitableTimer(timer, &relative, 0, NULL, NULL, FALSE))
++            WaitForSingleObject(timer, INFINITE);
++    }
++    while (SDL_GetPerformanceCounter() < target) {}
++}
++#endif
++
+ /* Whether the last picture() came from cyc_render_present (the native frame or
+  * a game compositor's), whose native origin cyc_render_native_origin knows. */
+ static bool s_picture_rendered;
+@@ -326,13 +432,21 @@ static bool s_picture_rendered;
+ static const uint32_t *picture(int *w, int *h)
+ {
+     s_picture_rendered = false;
++    s_picture_scale = 1;
++    if (s_extras && s_extras->present_phase)
++        s_extras->present_phase(s_extras->ctx, s_arcade_present_part, s_arcade_present_parts);
+ #ifdef NESRECOMP_CYCLE_HDPACK_MODS
+     const uint32_t *hd = cyc_hdpack_mod_present(w, h);
+     if (hd) return hd;
+ #endif
+     if (s_extras && s_extras->present) {
+         const uint32_t *p = s_extras->present(s_extras->ctx, w, h);
+-        if (p && *w > 0 && *h > 0 && *w <= CYC_PRESENT_MAX_DIMENSION && *h <= CYC_PRESENT_MAX_DIMENSION) return p;
++        if (p && *w > 0 && *h > 0 && *w <= CYC_PRESENT_MAX_DIMENSION && *h <= CYC_PRESENT_MAX_DIMENSION) {
++            unsigned scale = s_extras->present_scale ? s_extras->present_scale(s_extras->ctx) : 1;
++            if (scale >= 1 && scale <= 8 && *w % (int)scale == 0 && *h % (int)scale == 0)
++                s_picture_scale = scale;
++            return p;
++        }
+     }
+     s_picture_rendered = true;
+     return cyc_render_present(w, h);
+@@ -404,7 +518,34 @@ static bool load_state_slot(void)
+     return ok;
+ }
+ 
+-static int logical_h(void) { return s_tex_h + (s_bar ? BAR_ROWS : 0); }
++/* Use the uploaded texture's factor. Debug picture() calls can prepare a
++ * different source before the next show(), without changing the viewport. */
++static int picture_w(void) { return s_tex_w / (int)(s_texture_scale ? s_texture_scale : 1); }
++static int picture_h(void) { return s_tex_h / (int)(s_texture_scale ? s_texture_scale : 1); }
++static int logical_h(void) { return picture_h() + (s_bar ? BAR_ROWS : 0); }
++
++#ifdef ARCADE_NATIVE_MENU
++static ArcadeFrame picture_frame_layout(int w, int h)
++{
++#ifdef __ANDROID__
++    const ArcadeAspect aspect = arcade_display_aspect(s_set.display_aspect, 256, 240);
++    return arcade_frame_layout_aspect_style(w, h, aspect.w, aspect.h, s_set.frame_mode);
++#elif defined(ARCADE_STAGE_EFFECTS)
++    return arcade_frame_layout_style(w, h, s_set.frame_mode);
++#else
++    return arcade_frame_layout(w, h);
++#endif
++}
++
++static bool arcade_has_frame(void)
++{
++#ifdef ARCADE_STAGE_EFFECTS
++    if (s_set.frame_mode > ARCADE_FRAME_CLASSIC && s_set.frame_mode < ARCADE_FRAME_MODE_COUNT)
++        return true;
++#endif
++    return arcade_menu_active() && s_set.frame_mode == ARCADE_FRAME_CLASSIC;
++}
++#endif
+ 
+ static void apply_picture_scale(void)
+ {
+@@ -414,35 +555,93 @@ static void apply_picture_scale(void)
+      * accelerated renderer can produce a black frame with that negative
+      * viewport. Fit fractionally until the window is large enough, keeping
+      * the player's integer-scaling preference for subsequent enlargement. */
+-    SDL_bool integer = s_set.integer_scale && ow >= s_tex_w && oh >= logical_h()
++    SDL_bool integer = s_set.integer_scale && ow >= picture_w() && oh >= logical_h()
+                      ? SDL_TRUE : SDL_FALSE;
+     if (SDL_RenderGetIntegerScale(s_ren) != integer)
+         SDL_RenderSetIntegerScale(s_ren, integer);
++#ifdef ARCADE_NATIVE_MENU
++#ifdef __ANDROID__
++    if (arcade_menu_active() && s_set.display_aspect != ARCADE_ASPECT_NATIVE && ow > 0 && oh > 0) {
++        const int w = picture_w(), h = logical_h();
++        const ArcadeAspect aspect = arcade_display_aspect(s_set.display_aspect, w, h);
++        const ArcadeRect drawable = {0, 0, ow, oh};
++        const ArcadeRect area = arcade_has_frame() ? picture_frame_layout(ow, oh).inner : drawable;
++        const ArcadeRect picture = arcade_fit_aspect_picture(area, aspect.w, aspect.h, h, s_set.integer_scale);
++        if (picture.w > 0 && picture.h > 0) {
++            const SDL_Rect viewport = {picture.x, picture.y, picture.w, picture.h};
++            SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
++            SDL_RenderSetViewport(s_ren, &viewport);
++            SDL_RenderSetScale(s_ren, (float)picture.w / w, (float)picture.h / h);
++        }
++        return;
++    }
++#endif
++    if (arcade_has_frame() && ow > 0 && oh > 0) {
++        const int w = picture_w(), h = logical_h();
++        const ArcadeRect picture = arcade_fit_picture(picture_frame_layout(ow, oh).inner,
++                                                       w, h, s_set.integer_scale);
++        if (picture.w > 0 && picture.h > 0) {
++            const SDL_Rect viewport = {picture.x, picture.y, picture.w, picture.h};
++            SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
++            SDL_RenderSetViewport(s_ren, &viewport);
++            SDL_RenderSetScale(s_ren, (float)picture.w / w, (float)picture.h / h);
++        }
++    }
++#endif
+ }
+ 
+ static void apply_settings(void)
+ {
++#ifdef ARCADE_STAGE_EFFECTS
++    arcade_video_set_outlines(s_set.game_outlines != 0);
++    arcade_video_set_shadows(s_set.game_shadows != 0, (unsigned)s_set.shadow_intensity);
++    arcade_video_set_background_color(s_set.game_background_rgb);
++#endif
+     if (!s_win) return;
++#ifdef __ANDROID__
++    s_android_refresh_rate = arcade_android_display_rate(s_set.fps_target);
++#else
+     Uint32 fs = s_set.fullscreen == 1 ? SDL_WINDOW_FULLSCREEN_DESKTOP : s_set.fullscreen == 2 ? SDL_WINDOW_FULLSCREEN : 0;
+     if ((SDL_GetWindowFlags(s_win) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != fs)
+         SDL_SetWindowFullscreen(s_win, fs);
+-    if (!fs) SDL_SetWindowSize(s_win, s_tex_w * s_set.window_scale, logical_h() * s_set.window_scale);
+-    SDL_RenderSetLogicalSize(s_ren, s_tex_w, logical_h());
++    if (!fs && (s_applied_window_scale != s_set.window_scale ||
++                s_applied_picture_w != picture_w() || s_applied_picture_h != logical_h())) {
++        SDL_SetWindowSize(s_win, picture_w() * s_set.window_scale, logical_h() * s_set.window_scale);
++        s_applied_window_scale = s_set.window_scale;
++        s_applied_picture_w = picture_w();
++        s_applied_picture_h = logical_h();
++    }
++#endif
++    SDL_RenderSetLogicalSize(s_ren, picture_w(), logical_h());
+     apply_picture_scale();
+     if (s_tex) SDL_SetTextureScaleMode(s_tex, s_set.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+ }
+ 
+ static bool ensure_texture(int w, int h)
+ {
+-    if (s_tex && w == s_tex_w && h == s_tex_h) return true;
+-    if (s_tex) SDL_DestroyTexture(s_tex);
+-    s_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
++    if (s_tex && w == s_tex_w && h == s_tex_h && s_texture_scale == s_picture_scale) return true;
++    const int old_w = picture_w(), old_h = picture_h();
++    const bool had_texture = s_tex != NULL;
++    SDL_Texture **slot = &s_picture_textures[s_picture_scale > 1];
++    int slot_w = 0, slot_h = 0;
++    if (*slot) SDL_QueryTexture(*slot, NULL, NULL, &slot_w, &slot_h);
++    if (!*slot || slot_w != w || slot_h != h) {
++        SDL_Texture *texture = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_ARGB8888,
++                                                SDL_TEXTUREACCESS_STREAMING, w, h);
++        if (!texture) return false;
++        if (*slot) SDL_DestroyTexture(*slot);
++        *slot = texture;
++        SDL_SetTextureScaleMode(texture, s_set.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
++    }
++    s_tex = *slot;
+     s_tex_w = w;
+     s_tex_h = h;
+-    if (s_tex) SDL_SetTextureScaleMode(s_tex, s_set.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+-    SDL_RenderSetLogicalSize(s_ren, s_tex_w, logical_h());
+-    apply_picture_scale();
+-    return s_tex != NULL;
++    s_texture_scale = s_picture_scale;
++    if (!had_texture || old_w != picture_w() || old_h != picture_h()) {
++        SDL_RenderSetLogicalSize(s_ren, picture_w(), logical_h());
++        apply_picture_scale();
++    }
++    return true;
+ }
+ 
+ /* ---- controllers ---- */
+@@ -576,6 +775,9 @@ static int      s_act_hold[CYC_INPUT_PLAYERS][CYC_INPUT_BUTTONS];
+ static int      s_sc_hold[CYC_SC_COUNT];
+ static char     s_ui_shot[1024];
+ static int      s_ui_shot_id = -1;
++#ifdef ARCADE_PC_BACKGROUND
++static bool     s_screenshot_requested;
++#endif
+ static char     s_toast_title[64], s_toast_body[256];
+ static bool     s_toast_up;
+ static bool menu_open(void);
+@@ -908,6 +1110,7 @@ static void tcp_ping(int id, const char *line)
+  * compositor's declared origin (cyc_render.h), centered otherwise. */
+ static int picture_native_origin(int w)
+ {
++    w /= (int)s_picture_scale;
+     if (w <= 256) return 0;
+     return s_picture_rendered ? cyc_render_native_origin(w) : (w - 256) / 2;
+ }
+@@ -920,7 +1123,8 @@ static void zapper_window_point(int wx, int wy, int *x, int *y, int *px, int *py
+     SDL_RenderWindowToLogical(s_ren, wx, wy, &lx, &ly);
+     int w, h;
+     picture(&w, &h);
+-    bool inside = lx >= 0 && lx < (float)w && ly >= 0 && ly < (float)h;
++    bool inside = lx >= 0 && lx < (float)(w / (int)s_picture_scale) &&
++                  ly >= 0 && ly < (float)(h / (int)s_picture_scale);
+     if (px) *px = inside ? (int)lx : -1;
+     if (py) *py = inside ? (int)ly : -1;
+     lx -= (float)picture_native_origin(w);
+@@ -1047,8 +1251,8 @@ static void bar_text(int x, int y, const char *s)
+ 
+ static void draw_drive_bar(bool loading)
+ {
+-    int y0 = s_tex_h;
+-    SDL_Rect bar = { 0, y0, s_tex_w, BAR_ROWS };
++    int y0 = picture_h();
++    SDL_Rect bar = { 0, y0, picture_w(), BAR_ROWS };
+     SDL_SetRenderDrawColor(s_ren, 24, 24, 32, 255);
+     SDL_RenderFillRect(s_ren, &bar);
+     char text[64], name[24];
+@@ -1081,7 +1285,7 @@ static void draw_drive_bar(bool loading)
+     const char *save = cyc_host_disk_save_status();
+     if (save && *save) {
+         SDL_SetRenderDrawColor(s_ren, 150, 200, 255, 255);
+-        bar_text(s_tex_w - 2 - (int)strlen(save) * 4, y0 + 2, save);
++        bar_text(picture_w() - 2 - (int)strlen(save) * 4, y0 + 2, save);
+     }
+ }
+ 
+@@ -1119,22 +1323,338 @@ static bool dev_key(SDL_Scancode sc)
+ 
+ /* ---- presentation ---- */
+ 
++static bool capture_window_picture(const char *path, int w, int h)
++{
++    if (w <= 0 || h <= 0) return false;
++    uint32_t *px = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
++    if (!px) return false;
++    /* ReadPixels(NULL) uses the active viewport. Include the complete frame. */
++    float scale_x, scale_y;
++    SDL_RenderGetScale(s_ren, &scale_x, &scale_y);
++    SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
++    SDL_Rect viewport;
++    SDL_RenderGetViewport(s_ren, &viewport);
++    SDL_RenderSetViewport(s_ren, NULL);
++    const bool ok = SDL_RenderReadPixels(s_ren, NULL, SDL_PIXELFORMAT_ARGB8888, px, w * 4) == 0 &&
++                    cyc_write_png(path, px, w, h);
++    SDL_RenderSetViewport(s_ren, &viewport);
++    SDL_RenderSetScale(s_ren, scale_x, scale_y);
++    free(px);
++    return ok;
++}
++
++#ifdef ARCADE_PC_BACKGROUND
++static void save_game_screenshot(void)
++{
++    static unsigned next_number;
++    char path[64];
++    for (;;) {
++        snprintf(path, sizeof(path), "cyc_shot_%04u.png", next_number++);
++        /* Claim a free name before writing, including across game instances. */
++        const HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
++        if (file != INVALID_HANDLE_VALUE) {
++            CloseHandle(file);
++            break;
++        }
++        const DWORD error = GetLastError();
++        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
++            fprintf(stderr, "cannot create screenshot %s (Windows error %lu)\n", path, (unsigned long)error);
++            return;
++        }
++    }
++    int w = 0, h = 0;
++    SDL_GetRendererOutputSize(s_ren, &w, &h);
++    if (capture_window_picture(path, w, h)) {
++        printf("saved %s\n", path);
++        fflush(stdout);
++    } else {
++        DeleteFileA(path);
++        fprintf(stderr, "cannot write screenshot %s\n", path);
++    }
++}
++#endif
++
+ static void present_shot(long frame)
+ {
++    char path[1024];
++    const char *base = s_present_out, *dot = strrchr(base, '.');
++    int stem = (int)(dot ? (size_t)(dot - base) : strlen(base));
++    snprintf(path, sizeof(path), "%.*s_%05ld%s", stem, base, frame, dot ? dot : ".png");
+     int w = 0, h = 0;
+     SDL_GetRendererOutputSize(s_ren, &w, &h);
+-    uint32_t *px = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
+-    if (!px) return;
+-    if (SDL_RenderReadPixels(s_ren, NULL, SDL_PIXELFORMAT_ARGB8888, px, w * 4) == 0) {
+-        char path[1024];
+-        const char *base = s_present_out, *dot = strrchr(base, '.');
+-        int stem = (int)(dot ? (size_t)(dot - base) : strlen(base));
+-        snprintf(path, sizeof(path), "%.*s_%05ld%s", stem, base, frame, dot ? dot : ".png");
+-        if (!cyc_write_png(path, px, w, h)) fprintf(stderr, "cannot write %s\n", path);
++    if (!capture_window_picture(path, w, h)) fprintf(stderr, "cannot write %s\n", path);
++}
++
++/* ARCADE_FPS_OVERLAY_V050 */
++static double s_arcade_fps_nes = 0.0;
++static double s_arcade_fps_pantalla = 0.0;
++#ifdef ARCADE_PC_BACKGROUND
++static double s_arcade_fps_interpolated = 0.0;
++#endif
++#ifdef __ANDROID__
++static double s_arcade_cpu_ms, s_arcade_draw_ms, s_arcade_swap_ms, s_arcade_peak_ms;
++#endif
++
++/* ARCADE_FPS_HUD_MINIMO_V060 */
++/* Fuente NES 3x5, sin recuadro ni fondo. */
++static void arcade_fps_texto(
++    int x, int y, const char *texto,
++    Uint8 r, Uint8 g, Uint8 b)
++{
++    SDL_SetRenderDrawColor(s_ren, r, g, b, 255);
++    SDL_Point points[64 * 5 * 3];
++    int count = 0;
++
++    for (const char *p = texto; *p; ++p, x += 4) {
++        const uint8_t *glifo = cyc_overlay_glyph(*p);
++
++        if (!glifo) continue;
++
++        for (int fila = 0; fila < 5; ++fila) {
++            for (int col = 0; col < 3; ++col) {
++                if (glifo[fila] & (4 >> col)) {
++                    points[count++] = (SDL_Point){x + col, y + fila};
++                    if (count == (int)SDL_arraysize(points)) {
++                        SDL_RenderDrawPoints(s_ren, points, count);
++                        count = 0;
++                    }
++                }
++            }
++        }
+     }
+-    free(px);
++    if (count) SDL_RenderDrawPoints(s_ren, points, count);
+ }
+ 
++static void arcade_fps_dibujar(void)
++{
++    char linea[64];
++
++    /* Valores reales, redondeados como un HUD retro. */
++    snprintf(
++        linea,
++        sizeof(linea),
++        "NES %.0f  FPS %.0f",
++        s_arcade_fps_nes,
++        s_arcade_fps_pantalla
++    );
++#ifdef ARCADE_PC_BACKGROUND
++    if (s_set.fps_target == 120 || s_set.fps_target == 180) {
++        const size_t used = strlen(linea);
++        snprintf(linea + used, sizeof(linea) - used, "  INT %.0f", s_arcade_fps_interpolated);
++    }
++#endif
++
++    /* Cada caracter ocupa 4 pixeles de ancho. */
++    const int ancho = (int)strlen(linea) * 4;
++
++    /* Centrado horizontal y cerca del borde superior. */
++    const int x = (picture_w() - ancho) / 2;
++    const int y = 2;
++
++    if (x < 1 || picture_h() < 12)
++        return;
++
++    /* Texto blanco estilo NES. */
++    arcade_fps_texto(
++        x, y,
++        linea,
++        235, 235, 235
++    );
++#ifdef __ANDROID__
++    snprintf(linea, sizeof(linea), s_set.arcade_language == ARCADE_LANGUAGE_ENGLISH
++                ? "CPU %.1f DRAW %.1f SWAP %.1f PEAK %.1f" : "CPU %.1f DIB %.1f SWAP %.1f PICO %.1f",
++             s_arcade_cpu_ms, s_arcade_draw_ms, s_arcade_swap_ms, s_arcade_peak_ms);
++    const int timing_x = (picture_w() - (int)strlen(linea) * 4) / 2;
++    if (timing_x >= 1 && picture_h() >= 16) {
++        arcade_fps_texto(timing_x, y + 7, linea, 235, 235, 235);
++    }
++#endif
++}
++#ifdef ARCADE_NATIVE_MENU
++#ifdef ARCADE_STAGE_EFFECTS
++static bool draw_frame_art(ArcadeFrame frame, int style, uint32_t rgb)
++{
++    ArcadeFrameArt art;
++    arcade_frame_art(&art, frame, style, rgb);
++    if (!art.count) return false;
++    SDL_Vertex vertices[ARCADE_FRAME_ART_QUADS * 4];
++    int indices[ARCADE_FRAME_ART_QUADS * 6];
++    for (unsigned i = 0; i < art.count; ++i) {
++        const ArcadeFrameQuad *quad = &art.quads[i];
++        const SDL_Color color = {(Uint8)(quad->rgb >> 16), (Uint8)(quad->rgb >> 8), (Uint8)quad->rgb, 255};
++        const int first = (int)i * 4;
++        for (int k = 0; k < 4; ++k) {
++            const ArcadeFramePoint at = quad->points[k];
++            vertices[first + k] = (SDL_Vertex){{(float)at.x, (float)at.y}, color, {0, 0}};
++        }
++        const int triangles[] = {first, first + 1, first + 2, first, first + 2, first + 3};
++        memcpy(indices + i * 6, triangles, sizeof(triangles));
++    }
++    return SDL_RenderGeometry(s_ren, NULL, vertices, (int)art.count * 4, indices, (int)art.count * 6) == 0;
++}
++#endif
++
++static void draw_picture_frame(void)
++{
++    int w = 0, h = 0;
++    SDL_GetRendererOutputSize(s_ren, &w, &h);
++    const ArcadeFrame frame = picture_frame_layout(w, h);
++    if (!frame.border) return;
++
++    float scale_x, scale_y;
++    SDL_RenderGetScale(s_ren, &scale_x, &scale_y);
++    /* Read and restore the physical viewport at unit scale. */
++    SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
++    SDL_Rect viewport;
++    SDL_RenderGetViewport(s_ren, &viewport);
++    SDL_RenderSetViewport(s_ren, NULL);
++
++    const uint32_t rgb = s_set.frame_rgb;
++#ifdef ARCADE_STAGE_EFFECTS
++    if (!draw_frame_art(frame, s_set.frame_mode, rgb))
++#endif
++    {
++        ArcadeRect edges[4];
++        arcade_frame_edges(frame, edges);
++        SDL_Rect strips[4];
++        for (int i = 0; i < 4; ++i)
++            strips[i] = (SDL_Rect){edges[i].x, edges[i].y, edges[i].w, edges[i].h};
++        SDL_SetRenderDrawColor(s_ren, (Uint8)(rgb >> 16), (Uint8)(rgb >> 8), (Uint8)rgb, 255);
++        SDL_RenderFillRects(s_ren, strips, (int)SDL_arraysize(strips));
++    }
++    SDL_RenderSetViewport(s_ren, &viewport);
++    SDL_RenderSetScale(s_ren, scale_x, scale_y);
++}
++
++static void draw_crt_mask(int width, int height, int intensity)
++{
++    const Uint8 gain = (Uint8)arcade_crt_mask_gain(intensity);
++    if (SDL_SetRenderDrawBlendMode(s_ren, SDL_BLENDMODE_MOD) != 0) return;
++    for (int channel = 0; channel < 3; ++channel) {
++        SDL_SetRenderDrawColor(s_ren, channel == 0 ? 255 : gain,
++                              channel == 1 ? 255 : gain, channel == 2 ? 255 : gain, 255);
++        SDL_Rect columns[128];
++        int count = 0;
++        for (int x = channel; x < width; x += 3) {
++            columns[count++] = (SDL_Rect){x, 0, 1, height};
++            if (count == (int)SDL_arraysize(columns)) {
++                SDL_RenderFillRects(s_ren, columns, count);
++                count = 0;
++            }
++        }
++        if (count) SDL_RenderFillRects(s_ren, columns, count);
++    }
++}
++
++#ifdef __ANDROID__
++static void reset_picture_filter(void)
++{
++    if (s_filter_tex) SDL_DestroyTexture(s_filter_tex);
++    s_filter_tex = NULL;
++}
++
++static bool draw_cached_filter(int filter, int intensity, int width, int height)
++{
++    if (!s_filter_tex || width != s_filter_w || height != s_filter_h) {
++        reset_picture_filter();
++        s_filter_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_ARGB8888,
++                                         SDL_TEXTUREACCESS_STREAMING, width, height);
++        if (!s_filter_tex) return false;
++        if (SDL_SetTextureBlendMode(s_filter_tex, SDL_BLENDMODE_MOD) != 0) {
++            reset_picture_filter();
++            return false;
++        }
++        SDL_SetTextureScaleMode(s_filter_tex, SDL_ScaleModeNearest);
++        s_filter_w = width;
++        s_filter_h = height;
++        s_filter_kind = ARCADE_FILTER_NONE;
++    }
++    if (filter != s_filter_kind || intensity != s_filter_intensity) {
++        void *pixels;
++        int pitch;
++        if (SDL_LockTexture(s_filter_tex, NULL, &pixels, &pitch) != 0) return false;
++        arcade_filter_mask(pixels, (size_t)pitch / sizeof(uint32_t), width, height, filter, intensity);
++        SDL_UnlockTexture(s_filter_tex);
++        s_filter_kind = filter;
++        s_filter_intensity = intensity;
++    }
++    const SDL_Rect area = {0, 0, width, height};
++    return SDL_RenderCopy(s_ren, s_filter_tex, NULL, &area) == 0;
++}
++#endif
++
++static void draw_picture_filter(void)
++{
++    enum { NES_WIDTH = 256, NES_HEIGHT = 240 };
++    const int filter = s_set.visual_filter;
++    const int *intensity = arcade_filter_intensity(filter, &s_set.grid_intensity,
++                                                   &s_set.scanline_intensity, &s_set.crt_intensity);
++    if (!intensity || *intensity == 0 || picture_w() != NES_WIDTH || picture_h() != NES_HEIGHT) return;
++
++    /* Draw in output pixels within the existing picture viewport. Its
++     * position and the logical coordinates used for input stay unchanged. */
++    float scale_x, scale_y;
++    SDL_RenderGetScale(s_ren, &scale_x, &scale_y);
++    SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
++    SDL_Rect viewport;
++    SDL_RenderGetViewport(s_ren, &viewport);
++    const int width = viewport.w;
++    const int height = s_bar ? SDL_min(viewport.h, (int)(NES_HEIGHT * scale_y)) : viewport.h;
++    const bool grid = filter == ARCADE_FILTER_GRID;
++    const bool crt = filter == ARCADE_FILTER_CRT;
++    if (grid ? arcade_grid_visible(width, height, NES_WIDTH, NES_HEIGHT) : height / 2 >= NES_HEIGHT) {
++#ifdef __ANDROID__
++        if (draw_cached_filter(filter, *intensity, width, height)) {
++            SDL_RenderSetScale(s_ren, scale_x, scale_y);
++            return;
++        }
++#endif
++        SDL_Rect lines[NES_WIDTH + NES_HEIGHT];
++        int count = 0;
++        if (grid) {
++            for (int x = 1; x < NES_WIDTH; ++x)
++                lines[count++] = (SDL_Rect){arcade_grid_offset(width, x, NES_WIDTH), 0, 1, height};
++            for (int y = 1; y < NES_HEIGHT; ++y)
++                lines[count++] = (SDL_Rect){0, arcade_grid_offset(height, y, NES_HEIGHT), width, 1};
++        } else {
++            for (int y = 0; y < NES_HEIGHT; ++y) {
++                const int bottom = arcade_grid_offset(height, y + 1, NES_HEIGHT);
++                const int band = arcade_scanline_width(bottom - arcade_grid_offset(height, y, NES_HEIGHT));
++                lines[count++] = (SDL_Rect){0, bottom - band, width, band};
++            }
++        }
++        SDL_BlendMode blend;
++        Uint8 r, g, b, a;
++        SDL_GetRenderDrawBlendMode(s_ren, &blend);
++        SDL_GetRenderDrawColor(s_ren, &r, &g, &b, &a);
++        SDL_SetRenderDrawBlendMode(s_ren, SDL_BLENDMODE_BLEND);
++        const int alpha = arcade_grid_alpha(*intensity);
++        SDL_SetRenderDrawColor(s_ren, 0, 0, 0, (Uint8)(crt ? alpha * 3 / 4 : alpha));
++        SDL_RenderFillRects(s_ren, lines, count);
++        if (crt && width / 3 >= NES_WIDTH) draw_crt_mask(width, height, *intensity);
++        SDL_SetRenderDrawColor(s_ren, r, g, b, a);
++        SDL_SetRenderDrawBlendMode(s_ren, blend);
++    }
++    SDL_RenderSetScale(s_ren, scale_x, scale_y);
++}
++
++static bool draw_sharp_picture(const uint32_t *pixels, int w, int h, const SDL_Rect *dest)
++{
++    if (!s_sharp_tex) {
++        s_sharp_tex = SDL_CreateTexture(s_ren, SDL_PIXELFORMAT_ARGB8888,
++                                      SDL_TEXTUREACCESS_STREAMING, w * 2, h * 2);
++        if (!s_sharp_tex) return false;
++        SDL_SetTextureScaleMode(s_sharp_tex, SDL_ScaleModeLinear);
++    }
++    void *expanded;
++    int pitch;
++    if (SDL_LockTexture(s_sharp_tex, NULL, &expanded, &pitch) != 0) return false;
++    arcade_expand_2x(expanded, (size_t)pitch / sizeof(uint32_t), pixels, w, h);
++    SDL_UnlockTexture(s_sharp_tex);
++    return SDL_RenderCopy(s_ren, s_sharp_tex, NULL, dest) == 0;
++}
++#endif
++
+ static void show(bool loading, const char *toast_title, const char *toast_body)
+ {
+     int w, h;
+@@ -1157,17 +1677,44 @@ static void show(bool loading, const char *toast_title, const char *toast_body)
+     (void)toast_title;
+     (void)toast_body;
+ #endif
+-    SDL_UpdateTexture(s_tex, NULL, pic, w * 4);
+     SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
+     SDL_RenderClear(s_ren);
+-    SDL_Rect dst = { 0, 0, w, h };
+-    SDL_RenderCopy(s_ren, s_tex, NULL, &dst);
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_has_frame()) draw_picture_frame();
++#endif
++    const SDL_Rect dst = { 0, 0, picture_w(), picture_h() };
++    bool drawn = false;
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_menu_active() || arcade_has_frame()) {
++        SDL_ScaleMode scale_mode = s_set.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest;
++        if (s_set.visual_filter == ARCADE_FILTER_SHARP) {
++            float scale_x, scale_y;
++            SDL_RenderGetScale(s_ren, &scale_x, &scale_y);
++            const int width = (int)(dst.w * scale_x + 0.5f);
++            const int height = (int)(dst.h * scale_y + 0.5f);
++            const bool fractional = arcade_sharp_fractional(width, height, dst.w, dst.h);
++            scale_mode = fractional ? SDL_ScaleModeLinear : SDL_ScaleModeNearest;
++            if (fractional && w == 256 && h == 240 && width >= w && height >= h)
++                drawn = draw_sharp_picture(pic, w, h, &dst);
++        }
++        SDL_ScaleMode previous;
++        if (!drawn && SDL_GetTextureScaleMode(s_tex, &previous) == 0 && previous != scale_mode)
++            SDL_SetTextureScaleMode(s_tex, scale_mode);
++    }
++#endif
++    if (!drawn) {
++        SDL_UpdateTexture(s_tex, NULL, pic, w * 4);
++        SDL_RenderCopy(s_ren, s_tex, NULL, &dst);
++    }
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_menu_active() || arcade_has_frame()) draw_picture_filter();
++#endif
+     CycZapperState gun;
+     cyc_zapper_state(&gun);
+     int aim_x = -1, aim_y = -1;
+     if (gun.port && !s_zapper_override) aim_x = s_aim_x, aim_y = s_aim_y;
+     else if (gun.port && gun.x >= 0) aim_x = gun.x + picture_native_origin(w), aim_y = gun.y;
+-    if (gun.port && s_set.zapper_crosshair && aim_x >= 0 && aim_x < w && !menu_open()) {
++    if (gun.port && s_set.zapper_crosshair && aim_x >= 0 && aim_x < picture_w() && !menu_open()) {
+         int x = aim_x, y = aim_y;
+         SDL_SetRenderDrawColor(s_ren, 0, 0, 0, 255);
+         SDL_Rect back = {x - 5, y - 1, 11, 3}; SDL_RenderFillRect(s_ren, &back);
+@@ -1182,22 +1729,26 @@ static void show(bool loading, const char *toast_title, const char *toast_body)
+     (void)loading;
+ #endif
+ #ifdef CYC_WITH_RECOMP_UI
+-    cyc_ui_render();
++    bool intro = false, english = false;
++#if defined(ARCADE_STAGE_EFFECTS) && defined(ARCADE_NATIVE_MENU)
++    intro = arcade_video_intro_visible();
++    english = s_set.arcade_language == ARCADE_LANGUAGE_ENGLISH;
++#endif
++    if (s_set.show_fps && !menu_open() && !intro)
++        arcade_fps_dibujar();
++    cyc_ui_render(intro, english);
++#endif
++#ifdef ARCADE_PC_BACKGROUND
++    if (s_screenshot_requested) {
++        s_screenshot_requested = false;
++        save_game_screenshot();
++    }
+ #endif
+     if (s_ui_shot_id >= 0) {
+         /* the TCP server's `screenshot layer ui`: everything drawn this frame */
+         int ow = 0, oh = 0;
+         SDL_GetRendererOutputSize(s_ren, &ow, &oh);
+-        uint32_t *px = (uint32_t *)malloc((size_t)ow * (size_t)oh * 4);
+-        /* ReadPixels(NULL) reads only the current picture viewport. Capture
+-         * the whole window, including pillarboxes and the full-size menu. */
+-        SDL_Rect viewport;
+-        SDL_RenderGetViewport(s_ren, &viewport);
+-        SDL_RenderSetViewport(s_ren, NULL);
+-        bool ok = px && SDL_RenderReadPixels(s_ren, NULL, SDL_PIXELFORMAT_ARGB8888, px, ow * 4) == 0 &&
+-                  cyc_write_png(s_ui_shot, px, ow, oh);
+-        SDL_RenderSetViewport(s_ren, &viewport);
+-        free(px);
++        bool ok = capture_window_picture(s_ui_shot, ow, oh);
+         char q[1100], fl[1200];
+         cyc_tcp_quote(s_ui_shot, q, sizeof(q));
+         snprintf(fl, sizeof(fl), "\"path\":%s,\"size\":[%d,%d]", q, ow, oh);
+@@ -1267,7 +1818,20 @@ int cyc_sdl_main(const char *title_in, int scale)
+         fprintf(stderr, "--uncapped requires a positive --exit-after frame limit\n");
+         return 2;
+     }
++cyc_sdl_return_to_launcher = false;
+     s_running=true;s_frames_done=(long)cyc_ring_frame;s_tex=NULL;s_pad_count=0;s_vpad_joy=NULL;
++    s_arcade_present_part = 0;
++    s_arcade_present_parts = 1;
++    s_arcade_fps_nes = s_arcade_fps_pantalla = 0.0;
++#ifdef ARCADE_PC_BACKGROUND
++    s_arcade_fps_interpolated = 0.0;
++#endif
++    s_picture_scale = 1;
++    s_texture_scale = 0;
++    memset(s_picture_textures, 0, sizeof(s_picture_textures));
++#ifdef ARCADE_NATIVE_MENU
++    s_sharp_tex = NULL;
++#endif
+     /* a path names the game by its file's stem */
+     char title[256];
+     const char *base = title_in, *s1 = strrchr(title_in, '/'), *s2 = strrchr(title_in, '\\');
+@@ -1281,7 +1845,12 @@ int cyc_sdl_main(const char *title_in, int scale)
+      * input for an unfocused application unless told otherwise. */
+     if (s_hidden) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+     cyc_diagnostics_note("initializing SDL video/controllers/audio");
+-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO) != 0) {
++    const Uint32 systems = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO;
++    bool shared_window = false;
++#ifdef ARCADE_NATIVE_MENU
++    shared_window = arcade_menu_active();
++#endif
++    if (SDL_Init(shared_window ? (systems & ~SDL_WasInit(systems)) : systems) != 0) {
+         char message[700]; snprintf(message, sizeof(message), "SDL initialization failed: %s", SDL_GetError());
+         cyc_diagnostics_error("%s\n", message);
+         cyc_sdl_error_box("Cannot start game", message);
+@@ -1297,15 +1866,29 @@ int cyc_sdl_main(const char *title_in, int scale)
+     picture(&w, &h);
+     s_tex_w = w;
+     s_tex_h = h;
+-    s_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w * s_set.window_scale,
+-                             logical_h() * s_set.window_scale,
+-                             SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (s_hidden ? SDL_WINDOW_HIDDEN : 0));
++    s_texture_scale = s_picture_scale;
++    s_applied_window_scale = 0;
++    s_applied_picture_w = s_applied_picture_h = 0;
++#ifdef ARCADE_NATIVE_MENU
++    if (shared_window) {
++        s_win = *arcade_menu_window();
++        /* The title screen already owns a size and position. Options can
++         * still resize the window after the first frame. */
++        s_applied_window_scale = s_set.window_scale;
++        s_applied_picture_w = picture_w();
++        s_applied_picture_h = logical_h();
++    } else
++#endif
++        s_win = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
++            picture_w() * s_set.window_scale, logical_h() * s_set.window_scale,
++            SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (s_hidden ? SDL_WINDOW_HIDDEN : 0));
+     s_ren = NULL;
+     if (!create_renderer() || !ensure_texture(w, h)) {
+         char message[700]; snprintf(message, sizeof(message), "Could not create the game window or renderer: %s", SDL_GetError());
+         cyc_diagnostics_error("%s\n", message);
+         cyc_sdl_error_box("Cannot start game", message);
+-        SDL_Quit();
++        SDL_DestroyRenderer(s_ren);
++        if (!shared_window) SDL_Quit();
+         return 1;
+     }
+     if (s_set.vsync)
+@@ -1335,8 +1918,14 @@ int cyc_sdl_main(const char *title_in, int scale)
+     want.format = AUDIO_S16SYS;
+     want.channels = 1;
+     want.samples = 1024;
+-    SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+-    if (dev && cyc_audio_enable(have.freq)) SDL_PauseAudioDevice(dev, 0);
++    SDL_AudioDeviceID dev = 0;
++    bool audio_primed = true;
++#ifdef ARCADE_NATIVE_MENU
++    dev = arcade_title_audio_take_device(&have);
++    audio_primed = arcade_menu_mode() == ARCADE_MODE_NONE;
++#endif
++    if (!dev) dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
++    if (dev && cyc_audio_enable(have.freq) && audio_primed) SDL_PauseAudioDevice(dev, 0);
+     else if (!dev) cyc_diagnostics_error("SDL audio: %s (continuing without sound)\n", SDL_GetError());
+     cyc_diagnostics_note("audio device=%u driver=%s rate=%d game_controllers=%d", dev,
+         SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "none", dev ? have.freq : 0, SDL_NumJoysticks());
+@@ -1352,6 +1941,25 @@ int cyc_sdl_main(const char *title_in, int scale)
+     const double frame_seconds = cyc_host_frame_seconds();
+     const Uint64 freq = SDL_GetPerformanceFrequency();
+     const Uint64 frame_ticks = (Uint64)(frame_seconds * (double)freq);
++    /* Arcade v0.5: FPS configurables sin alterar la simulacion NES. */
++    unsigned arcade_guest_count = 0;
++    unsigned arcade_present_count = 0;
++    Uint64 arcade_report_mark = SDL_GetPerformanceCounter();
++#ifdef ARCADE_PC_BACKGROUND
++    SDL_DisplayMode display = {0};
++    SDL_GetCurrentDisplayMode(SDL_GetWindowDisplayIndex(s_win), &display);
++    fprintf(stderr, "[arcade video] render=%s, monitor=%d Hz\n",
++            renderer.name ? renderer.name : "unknown", display.refresh_rate);
++    HANDLE frame_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                                                TIMER_MODIFY_STATE | SYNCHRONIZE);
++    Uint64 pc_cpu_ticks = 0, pc_draw_ticks = 0, pc_swap_ticks = 0;
++    unsigned pc_frames = 0, pc_presents = 0, previous_interpolated = 0, previous_pairs = 0;
++#endif
++
++    fprintf(stderr,
++        "[arcade fps] presentacion solicitada: %d FPS; "
++        "logica NES sin modificar; interpolacion visual experimental\n",
++        s_set.fps_target);
+     Uint64 next = SDL_GetPerformanceCounter();
+     Uint64 fps_mark = next, shown = 0;
+     const Uint64 measurement_start = next;
+@@ -1359,22 +1967,50 @@ int cyc_sdl_main(const char *title_in, int scale)
+     uint64_t audio_samples_produced = 0, audio_samples_queued = 0;
+     uint64_t native_mark = cyc_run_native_cycles;
+     uint64_t cycles_mark = cyc_cycle_count();
+-    int frames = 0, shot = 0;
++    int frames = 0;
++#ifdef ARCADE_PC_BACKGROUND
++    s_screenshot_requested = false;
++#else
++    int shot = 0;
++#endif
+     long loops = 0;
+     bool prev[CYC_SC_COUNT] = { false };
+     bool hold_input = false;     /* after the menu closes: until every key is up */
++#ifdef ARCADE_NATIVE_MENU
++    ArcadeModeLaunch mode_launch;
++    arcade_mode_begin(&mode_launch, arcade_menu_mode());
++#endif
++#ifdef CYC_WITH_RECOMP_UI
++    bool text_shortcuts_wait_release = false;
++#endif
+     bool was_open = false;
+     SDL_SetWindowTitle(s_win, title);
++#ifdef __ANDROID__
++    Uint64 cpu_ticks = 0, draw_ticks = 0, swap_ticks = 0, peak_ticks = 0;
++    unsigned cpu_samples = 0, present_samples = 0;
++    s_arcade_cpu_ms = s_arcade_draw_ms = s_arcade_swap_ms = s_arcade_peak_ms = 0.0;
++    arcade_frame_performance_start();
++#endif
+ 
+     while (s_running) {
++#if defined(__ANDROID__) || defined(ARCADE_PC_BACKGROUND)
++        const Uint64 frame_start = SDL_GetPerformanceCounter();
++#endif
++        s_arcade_present_part = 0;
++        s_arcade_present_parts = 1;
+         vpad_tick(s_frames_done);
+         cyc_tcp_poll();
+         tcp_tick();
+         SDL_Event ev;
+         bool open = menu_open();
+         while (SDL_PollEvent(&ev)) {
++#if defined(__ANDROID__) && defined(ARCADE_NATIVE_MENU)
++            if (ev.type == SDL_RENDER_DEVICE_RESET || ev.type == SDL_RENDER_TARGETS_RESET)
++                reset_picture_filter();
++#endif
+ #ifdef CYC_WITH_RECOMP_UI
+             cyc_ui_process_event(&ev);
++            if (cyc_ui_text_owns_event(cyc_ui_text_input_active(), &ev)) continue;
+ #endif
+             if (ev.type == SDL_CONTROLLERDEVICEREMOVED ||
+                 (!open && (!s_pause_unfocused || s_hidden || (SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS)))) {
+@@ -1423,6 +2059,9 @@ int cyc_sdl_main(const char *title_in, int scale)
+                 if (s_act_hold[p][b]) st.buttons[p] |= (uint8_t)(0x80 >> b);
+         for (int i = 0; i < CYC_SC_COUNT; ++i)
+             if (s_sc_hold[i]) st.shortcut[i] = true;
++#ifdef CYC_WITH_RECOMP_UI
++        cyc_ui_text_filter_shortcuts(cyc_ui_text_input_active(), &text_shortcuts_wait_release, &st);
++#endif
+         bool edge[CYC_SC_COUNT];
+         for (int i = 0; i < CYC_SC_COUNT; ++i) {
+             edge[i] = st.shortcut[i] && !prev[i];
+@@ -1437,19 +2076,24 @@ int cyc_sdl_main(const char *title_in, int scale)
+             fflush(stdout);
+         }
+         if (edge[CYC_SC_DISK] && s_fds) cyc_host_disk_press(now, s_frames_done);
++#ifndef __ANDROID__
+         if (edge[CYC_SC_FULLSCREEN]) {
+             s_set.fullscreen = s_set.fullscreen ? 0 : 1;
+             apply_settings();
+             save_settings();
+         }
+-        if (edge[CYC_SC_SAVE_STATE] && !menu_open()) save_state_slot();
+-        if (edge[CYC_SC_LOAD_STATE] && !menu_open()) load_state_slot();
++#endif
++/* Modo arcade: F8 y F9 no permiten guardar ni cargar partidas. */;
+         if (edge[CYC_SC_SCREENSHOT]) {
++#ifdef ARCADE_PC_BACKGROUND
++            s_screenshot_requested = true;
++#else
+             char name[64];
+             int pw, ph;
+             const uint32_t *pic = picture(&pw, &ph);
+             snprintf(name, sizeof(name), "cyc_shot_%04d.png", shot++);
+             if (cyc_write_png(name, pic, pw, ph)) printf("saved %s\n", name);
++#endif
+         }
+         open = menu_open();
+         if (was_open && !open) {
+@@ -1484,9 +2128,21 @@ int cyc_sdl_main(const char *title_in, int scale)
+         bool inactive = s_pause_unfocused && !s_hidden && !(SDL_GetWindowFlags(s_win) & SDL_WINDOW_INPUT_FOCUS);
+         bool loading = false, fast = false;
+         bool online=false,replay=false;
++#ifdef ARCADE_NATIVE_MENU
++        bool game_over_complete = false;
++#endif
+ #ifdef NESRECOMP_NET
+         online=nes_netplay_active();
+         if(online&&cyc_net_leaving()){s_running=false;break;}
++#endif
++#ifdef __ANDROID__
++        const bool high_refresh = s_set.fps_target == 120 && s_android_refresh_rate >= 119;
++#ifdef ARCADE_NATIVE_MENU
++        arcade_video_set_interpolation(high_refresh && !online && !s_uncapped);
++#endif
++#elif defined(ARCADE_PC_BACKGROUND)
++        const bool high_refresh = s_set.fps_target == 120 || s_set.fps_target == 180;
++        arcade_video_set_interpolation(high_refresh && !online && !s_uncapped);
+ #endif
+         if (online || (!open && !inactive)) {
+             cyc_host_window_replay(s_frames_done, st.buttons, CYC_INPUT_PLAYERS);
+@@ -1508,6 +2164,20 @@ int cyc_sdl_main(const char *title_in, int scale)
+             cyc_host_disk_frame(now, s_frames_done);
+             cyc_session_logical_input(st.buttons,CYC_INPUT_PLAYERS);
+             cyc_session_input(buttons);
++#ifdef ARCADE_NATIVE_MENU
++            if (mode_launch.status == ARCADE_MODE_PENDING) {
++                ArcadeModeStatus status = arcade_mode_input(&mode_launch, cyc_mod_peek, buttons);
++                if (status != ARCADE_MODE_PENDING) {
++                    hold_input = true;
++                    cyc_diagnostics_note("arcade mode=%d handoff=%s", mode_launch.mode,
++                        status == ARCADE_MODE_STARTED ? "started" : "timed out");
++                    if (status == ARCADE_MODE_TIMED_OUT && shared_window) {
++                        cyc_sdl_return_to_launcher = true;
++                        break;
++                    }
++                }
++            }
++#endif
+             cyc_set_controller(0, buttons[0]);
+             cyc_set_controller(1, buttons[1]);
+             zapper_mouse_frame();
+@@ -1515,27 +2185,72 @@ int cyc_sdl_main(const char *title_in, int scale)
+             cyc_session_frame_begin();
+             cyc_run_frame();
+             cyc_session_frame_end();
++#ifdef ARCADE_NATIVE_MENU
++            arcade_mode_frame_audio(&mode_launch);
++#endif
+ #ifdef NESRECOMP_NET
+             if(online)cyc_net_finish();
+ #endif
+             frames++;
++            arcade_guest_count++;
+             cyc_host_frame_done(++s_frames_done);
++#ifdef ARCADE_NATIVE_MENU
++            if (s_running && shared_window && !online)
++                game_over_complete = arcade_mode_game_over_complete(&mode_launch, cyc_mod_peek);
++#endif
+             loading = s_fds && cyc_host_frame_unpaced();
+-            fast = !online&&(st.shortcut[CYC_SC_FAST_FORWARD] || loading);
++            /* Modo arcade: no acelerar mediante Tab o RT. */
++fast = !online && loading;
+         }
++        bool starting_mode = false;
++#ifdef ARCADE_NATIVE_MENU
++        starting_mode = mode_launch.status == ARCADE_MODE_PENDING;
++#endif
++        bool intro_audio = false;
++#ifdef ARCADE_NATIVE_MENU
++        intro_audio = arcade_video_intro_visible();
++#endif
+         int16_t pcm[4096];
+         size_t n;
+         while ((n = cyc_audio_read(pcm, 4096)) > 0) {
++            if (s_extras && s_extras->audio_mix_options)
++                s_extras->audio_mix_options(s_extras->ctx, s_set.music_enabled, s_set.music_volume);
+             cyc_session_audio_mix(pcm,n);
+             audio_samples_produced += n;
+-            /* Keep latency bounded: skip a frame's audio if ~100 ms are queued. */
+-            if (replay || !dev || fast || open || inactive || !s_set.audio_enabled || SDL_GetQueuedAudioSize(dev) >= (Uint32)(have.freq / 10) * 2)
++            if (replay || !dev || fast || open || inactive || !s_set.audio_enabled)
+                 continue;
++            const Uint32 queue_limit = (Uint32)(have.freq / (intro_audio ? 20 : 10)) * sizeof(int16_t);
++            if (intro_audio && audio_primed && SDL_GetQueuedAudioSize(dev) >= queue_limit) {
++                // Feed the fixed intro tune continuously when device pacing lags.
++                const uint64_t deadline = now_ms() + 75;
++                while (SDL_GetQueuedAudioSize(dev) >= queue_limit && now_ms() < deadline)
++                    SDL_Delay(1);
++            }
++            if (SDL_GetQueuedAudioSize(dev) >= queue_limit) continue;
++#ifdef ARCADE_NATIVE_MENU
++            arcade_mode_fade_intro_audio(&mode_launch, pcm, n);
++#endif
+             if (s_set.volume < 100)
+                 for (size_t i = 0; i < n; ++i) pcm[i] = (int16_t)(pcm[i] * s_set.volume / 100);
+-            SDL_QueueAudio(dev, pcm, (Uint32)(n * sizeof(int16_t)));
++            if (SDL_QueueAudio(dev, pcm, (Uint32)(n * sizeof(int16_t)))) continue;
++            if (!audio_primed && SDL_GetQueuedAudioSize(dev) >= have.samples * 2u * sizeof(int16_t)) {
++                audio_primed = true;
++                SDL_PauseAudioDevice(dev, 0);
++            }
+             audio_samples_queued += n;
+         }
++#ifdef ARCADE_NATIVE_MENU
++        if (game_over_complete) {
++            /* Play out the last queued samples without rendering or ticking
++             * the guest title screen. A stalled audio device cannot block. */
++            const uint64_t deadline = now_ms() + 150;
++            while (dev && SDL_GetQueuedAudioSize(dev) && now_ms() < deadline)
++                SDL_Delay(1);
++            cyc_sdl_return_to_launcher = true;
++            cyc_diagnostics_note("arcade game over complete, returning to menu");
++            break;
++        }
++#endif
+         if(replay){next=SDL_GetPerformanceCounter();continue;}
+ 
+         /* Keep guest deadlines independent of the display. A late picture is
+@@ -1544,21 +2259,88 @@ int cyc_sdl_main(const char *title_in, int scale)
+          * VSync. If a driver unexpectedly refuses to disable it, omit those
+          * presents rather than slowing guest execution. */
+         Uint64 tnow = SDL_GetPerformanceCounter();
++#ifdef ARCADE_PC_BACKGROUND
++        const bool measure_pc = !open && !inactive && !starting_mode && !fast && !s_uncapped;
++        if (measure_pc) {
++            pc_cpu_ticks += tnow - frame_start;
++            ++pc_frames;
++        }
++#endif
+         bool unpaced = fast || s_uncapped;
+-        renderer_vsync(s_set.vsync && !unpaced);
++#ifdef __ANDROID__
++        renderer_vsync(s_set.vsync && !unpaced && !high_refresh);
++#else
++        renderer_vsync(s_set.vsync && !unpaced && s_set.fps_target == 60);
++#endif
++        /* The game's optional compositor receives a rational subframe time;
++         * all UI, unpaced and online pictures keep the native path. */
++        s_arcade_present_part = 0;
++        s_arcade_present_parts =
++            !unpaced && !open && !inactive && !loading && !online && !s_vsync_active &&
++#ifdef __ANDROID__
++            high_refresh ? 2 : 1;
++#else
++            (s_set.fps_target == 120 || s_set.fps_target == 180)
++            ? (unsigned)(s_set.fps_target / 60) : 1;
++#endif
+         bool present = cyc_frame_present_due(tnow, next, frame_ticks, shown,
+                                              s_vsync_active, unpaced || open || inactive);
+-        if (present && !(unpaced && s_vsync_active) &&
++#ifdef __ANDROID__
++        const bool measure_game = !open && !inactive && !starting_mode && !unpaced;
++        Uint64 work_done = tnow;
++        Uint64 first_present_cost = 0, extra_work = 0;
++        const bool arcade_omitir_30 = false;
++#else
++        /* Arcade v0.5: 30 FPS solo afecta la presentacion. */
++        const bool arcade_omitir_30 =
++            s_set.fps_target == 30 &&
++            !unpaced && !open && !inactive && !online &&
++            (s_frames_done % 2) != 0;
++#endif
++#ifdef ARCADE_PC_BACKGROUND
++        Uint64 last_draw_started = tnow;
++#endif
++        if (present && !arcade_omitir_30 && !(unpaced && s_vsync_active) &&
+             (!loading || tnow - shown >= frame_ticks)) {
+             show(loading, toast_title, toast_body);
+             if (s_present_out && s_present_every > 0 && loops % s_present_every == 0) present_shot(s_frames_done);
++#ifdef __ANDROID__
++            work_done = SDL_GetPerformanceCounter();
++#elif defined(ARCADE_PC_BACKGROUND)
++            const Uint64 drawn = SDL_GetPerformanceCounter();
++#endif
+             SDL_RenderPresent(s_ren);
++            arcade_present_count++;
+             shown = SDL_GetPerformanceCounter();
++#ifdef ARCADE_PC_BACKGROUND
++            if (measure_pc) {
++                pc_draw_ticks += drawn - tnow;
++                pc_swap_ticks += shown - drawn;
++                ++pc_presents;
++            }
++#endif
++#ifdef __ANDROID__
++            first_present_cost = shown - tnow;
++            if (measure_game) {
++                draw_ticks += work_done - tnow;
++                swap_ticks += shown - work_done;
++                ++present_samples;
++            }
++#endif
+             /* the one point a new width applies: after this present, before the next picture */
+             cyc_video_apply_pending();
+         }
++#ifdef __ANDROID__
++        if (measure_game) {
++            cpu_ticks += tnow - frame_start;
++            ++cpu_samples;
++        }
++#endif
+         loops++;
+         tnow = SDL_GetPerformanceCounter();
++#ifdef __ANDROID__
++        Uint64 frame_work = tnow - frame_start;
++#endif
+ #ifdef CYC_DEV_UI
+         if (tnow - fps_mark >= freq) {
+             double secs = (double)(tnow - fps_mark) / (double)freq;
+@@ -1583,15 +2365,191 @@ int cyc_sdl_main(const char *title_in, int scale)
+             continue;
+         }
+         next += frame_ticks;
++
++        /* Each presentation can have a distinct geometric sprite position.
++         * The game compositor may fall back to native on unsafe transitions.
++         * Simulation, audio and input still advance once per NES frame. */
++        int arcade_partes = (int)s_arcade_present_parts;
++
++        if (!starting_mode && arcade_partes > 1 &&
++            !fast && !s_uncapped && !open && !inactive &&
++            !online && !s_vsync_active && next > tnow) {
++
++            for (int fraccion = 1; fraccion < arcade_partes; ++fraccion) {
++
++                Uint64 objetivo = next -
++                    (frame_ticks * (Uint64)(arcade_partes - fraccion)) /
++                    (Uint64)arcade_partes;
++
++                Uint64 actual = SDL_GetPerformanceCounter();
++
++#ifdef __ANDROID__
++                const Uint64 margin = freq / 1000;
++                if (!cyc_extra_present_fits(actual, objetivo, next, first_present_cost, margin))
++                    break;
++#elif defined(ARCADE_PC_BACKGROUND)
++                /* Spread late subframes instead of submitting several to the
++                 * compositor in a burst. Leave time for the next NES step. */
++                const Uint64 spacing = frame_ticks * 3 / (5 * (Uint64)arcade_partes);
++                const Uint64 earliest = last_draw_started + spacing;
++                if (objetivo < earliest) objetivo = earliest;
++                const Uint64 draw_cost = pc_presents
++                    ? (pc_draw_ticks + pc_swap_ticks) / pc_presents : freq / 1000;
++                const Uint64 reserve = draw_cost + freq / 4000;
++                if (next <= actual || next - actual <= reserve) break;
++                const Uint64 slack = next - actual - reserve;
++                const Uint64 timer_margin = freq / 5000;
++                const Uint64 latest = actual + (slack > timer_margin ? slack - timer_margin : 0);
++                if (objetivo > latest) objetivo = latest;
++#endif
++                if (objetivo > actual) {
++#ifdef __ANDROID__
++                    arcade_frame_wait_until(objetivo, freq);
++#elif defined(ARCADE_PC_BACKGROUND)
++                    arcade_pc_wait_until(objetivo, freq, frame_timer);
++#else
++                    Uint64 diferencia = objetivo - actual;
++                    Uint32 ms = (Uint32)(diferencia * 1000 / freq);
++
++                    if (ms > 1) SDL_Delay(ms - 1);
++
++                    while (SDL_GetPerformanceCounter() < objetivo) {}
++#endif
++                }
++
++                actual = SDL_GetPerformanceCounter();
++
++                /* Evitar una presentacion demasiado cerca del
++                   siguiente frame NES. */
++#ifdef __ANDROID__
++                if (!cyc_extra_present_fits(actual, objetivo, next, first_present_cost, margin))
++#elif defined(ARCADE_PC_BACKGROUND)
++                if (next <= actual || next - actual <= reserve)
++#else
++                if (actual + freq / 1000 >= next)
++#endif
++                    break;
++
++                s_arcade_present_part = (unsigned)fraccion;
++                show(false, toast_title, toast_body);
++#if defined(__ANDROID__) || defined(ARCADE_PC_BACKGROUND)
++                const Uint64 extra_drawn = SDL_GetPerformanceCounter();
++#endif
++                SDL_RenderPresent(s_ren);
++
++                shown = SDL_GetPerformanceCounter();
++                arcade_present_count++;
++#ifdef ARCADE_PC_BACKGROUND
++                last_draw_started = actual;
++                if (measure_pc) {
++                    pc_draw_ticks += extra_drawn - actual;
++                    pc_swap_ticks += shown - extra_drawn;
++                    ++pc_presents;
++                }
++#endif
++#ifdef __ANDROID__
++                if (measure_game) {
++                    extra_work += extra_drawn - actual;
++                    frame_work += shown - actual;
++                    draw_ticks += extra_drawn - actual;
++                    swap_ticks += shown - extra_drawn;
++                    ++present_samples;
++                }
++#endif
++            }
++
++            tnow = SDL_GetPerformanceCounter();
++        }
++        s_arcade_present_part = 0;
++        s_arcade_present_parts = 1;
++#ifdef __ANDROID__
++        if (measure_game) {
++            if (frame_work > peak_ticks) peak_ticks = frame_work;
++            arcade_frame_performance_report(work_done - frame_start + extra_work, freq);
++        }
++#endif
++        /* Diagnostico: simulacion frente a presentaciones. */
++        Uint64 arcade_now = SDL_GetPerformanceCounter();
++        if (arcade_now - arcade_report_mark >= freq) {
++            double segundos =
++                (double)(arcade_now - arcade_report_mark) / (double)freq;
++
++#ifndef __ANDROID__
++            fprintf(stderr,
++                "[arcade fps] NES=%.1f FPS | pantalla=%.1f FPS\n",
++                arcade_guest_count / segundos,
++                arcade_present_count / segundos);
++#endif
++#ifdef ARCADE_PC_BACKGROUND
++            ArcadeVideoStats video;
++            arcade_video_stats(&video);
++            s_arcade_fps_interpolated = (video.rendered - previous_interpolated) / segundos;
++            if (s_set.show_fps && pc_frames) {
++                const double ms_per_tick = 1000.0 / (double)freq;
++                fprintf(stderr, "[arcade video] CPU=%.2f ms, dibujo=%.2f ms, swap=%.2f ms, "
++                        "%u pares, %.1f subcuadros interpolados/s\n",
++                        pc_cpu_ticks * ms_per_tick / pc_frames,
++                        pc_presents ? pc_draw_ticks * ms_per_tick / pc_presents : 0.0,
++                        pc_presents ? pc_swap_ticks * ms_per_tick / pc_presents : 0.0,
++                        video.pairs - previous_pairs, s_arcade_fps_interpolated);
++            }
++            previous_pairs = video.pairs;
++            previous_interpolated = video.rendered;
++            pc_cpu_ticks = pc_draw_ticks = pc_swap_ticks = 0;
++            pc_frames = pc_presents = 0;
++#endif
++
++            s_arcade_fps_nes = arcade_guest_count / segundos;
++            s_arcade_fps_pantalla = arcade_present_count / segundos;
++#ifdef __ANDROID__
++            if (s_set.fps_target == 120)
++                s_android_refresh_rate = arcade_android_display_rate(0);
++            const double ms_per_tick = 1000.0 / (double)freq;
++            s_arcade_cpu_ms = cpu_samples ? cpu_ticks * ms_per_tick / cpu_samples : 0.0;
++            s_arcade_draw_ms = present_samples ? draw_ticks * ms_per_tick / present_samples : 0.0;
++            s_arcade_swap_ms = present_samples ? swap_ticks * ms_per_tick / present_samples : 0.0;
++            s_arcade_peak_ms = peak_ticks * ms_per_tick;
++            if (s_set.show_fps && cpu_samples)
++                SDL_Log("Arcade FPS: NES %.1f, present %.1f, CPU %.2f ms, draw %.2f ms, swap %.2f ms, peak %.2f ms",
++                        s_arcade_fps_nes, s_arcade_fps_pantalla, s_arcade_cpu_ms,
++                        s_arcade_draw_ms, s_arcade_swap_ms, s_arcade_peak_ms);
++            cpu_ticks = draw_ticks = swap_ticks = peak_ticks = 0;
++            cpu_samples = present_samples = 0;
++#endif
++            arcade_guest_count = 0;
++            arcade_present_count = 0;
++            arcade_report_mark = arcade_now;
++        }
++#ifdef __ANDROID__
++        /* ADPF, display queries and logs just ran. Base the wait on the
++         * current clock, including their work in this frame's deadline. */
++        tnow = SDL_GetPerformanceCounter();
++#endif
+         if (next > tnow) {
++#ifdef __ANDROID__
++            arcade_frame_wait_until(next, freq);
++#else
++#ifdef ARCADE_PC_BACKGROUND
++            if (high_refresh && !open && !inactive) {
++                arcade_pc_wait_until(next, freq, frame_timer);
++                continue;
++            }
++#endif
+             Uint32 ms = (Uint32)((next - tnow) * 1000 / freq);
+             if (ms > 1) SDL_Delay(ms - 1);
+             while (SDL_GetPerformanceCounter() < next) {}
++#endif
+         } else if (tnow - next > freq / 4) {
+             next = tnow; /* fell behind: don't try to catch up */
+         }
+     }
+ 
++#ifdef __ANDROID__
++    arcade_frame_performance_stop();
++#endif
++#ifdef ARCADE_PC_BACKGROUND
++    if (frame_timer) CloseHandle(frame_timer);
++#endif
+     if (s_uncapped) {
+         const double seconds = (double)(SDL_GetPerformanceCounter() - measurement_start) / (double)freq;
+         const long completed = s_frames_done - measurement_first_frame;
+@@ -1610,12 +2568,22 @@ int cyc_sdl_main(const char *title_in, int scale)
+     if (dev) SDL_CloseAudioDevice(dev);
+     for (int i = 0; i < s_pad_count; ++i) SDL_GameControllerClose(s_pads[i]);
+     if (s_vpad_joy) SDL_JoystickClose(s_vpad_joy);
+-    SDL_DestroyTexture(s_tex);
++    for (unsigned i = 0; i < SDL_arraysize(s_picture_textures); ++i)
++        if (s_picture_textures[i]) SDL_DestroyTexture(s_picture_textures[i]);
++#ifdef ARCADE_NATIVE_MENU
++    if (s_sharp_tex) SDL_DestroyTexture(s_sharp_tex);
++#ifdef __ANDROID__
++    reset_picture_filter();
++#endif
++#endif
+     SDL_DestroyRenderer(s_ren);
+-    SDL_DestroyWindow(s_win);
+-    SDL_Quit();
++    if (!shared_window) {
++        SDL_DestroyWindow(s_win);
++        SDL_Quit();
++    }
++    s_win = NULL;
+ #ifdef NESRECOMP_NET
+     if(nes_netplay_active())return 3;
+ #endif
+-    return 0;
++    return cyc_sdl_return_to_launcher ? 4 : 0;
+ }
+diff --git a/runner/cyc/cyc_settings.c b/runner/cyc/cyc_settings.c
+index b9fe775..de8e120 100644
+--- a/runner/cyc/cyc_settings.c
++++ b/runner/cyc/cyc_settings.c
+@@ -2,6 +2,14 @@
+  * cyc_settings.c - config.ini for the windowed cycle host (cyc_settings.h).
+  */
+ #include "cyc_settings.h"
++#include "cyc_arcade_aspect.h"
++#include "cyc_arcade_filter.h"
++#ifdef ARCADE_NATIVE_MENU
++#include "arcade_language.h"
++#endif
++#ifdef ARCADE_STAGE_EFFECTS
++#include "arcade_frame.h"
++#endif
+ 
+ #include <ctype.h>
+ #include <stdlib.h>
+@@ -19,9 +27,19 @@ void cyc_settings_default(CycSettings *s)
+     s->fullscreen = 0;
+     s->integer_scale = 1;
+     s->linear_filter = 0;
++    s->show_fps = 0;
++    s->frame_rgb = CYC_DEFAULT_FRAME_RGB;
++    s->game_background_rgb = CYC_DEFAULT_GAME_BACKGROUND_RGB;
++    s->shadow_intensity = CYC_DEFAULT_SHADOW_INTENSITY;
++    s->grid_intensity = 35;
++    s->scanline_intensity = 35;
++    s->crt_intensity = 35;
++    s->fps_target = 60;
+     s->vsync = 0;
+     s->audio_enabled = 1;
+     s->volume = 100;
++    s->music_enabled = 0;
++    s->music_volume = 35;
+     s->skip_launcher = 0;
+     s->view_mode = 0;
+     s->zapper_mouse = s->zapper_crosshair = 1;
+@@ -74,6 +92,25 @@ static bool parse_int(const char *v, int *out)
+     return true;
+ }
+ 
++static bool parse_display_range(const char *v, int maximum, int *out)
++{
++    char *end;
++    long x = strtol(v, &end, 10);
++    if (end == v || *trim(end) || x < 0 || x > maximum) return false;
++    *out = (int)x;
++    return true;
++}
++
++static bool parse_rgb24(const char *v, uint32_t *out)
++{
++    if (*v == '#') ++v;
++    if (strlen(v) != 6) return false;
++    for (int i = 0; i < 6; ++i)
++        if (!isxdigit((unsigned char)v[i])) return false;
++    *out = (uint32_t)strtoul(v, NULL, 16);
++    return true;
++}
++
+ typedef enum { SEC_NONE, SEC_DISPLAY, SEC_AUDIO, SEC_INPUT, SEC_LAUNCHER, SEC_FDS, SEC_KEYS, SEC_PADS, SEC_GAME, SEC_ZAPPER, SEC_NETPLAY } Section;
+ 
+ bool cyc_settings_load(CycSettings *s, const char *path, FILE *log, const CycSettingsGame *game)
+@@ -125,14 +162,59 @@ bool cyc_settings_load(CycSettings *s, const char *path, FILE *log, const CycSet
+             else if (eq_ci(key, "IntegerScale")) bad = !parse_int(val, &v) || (s->integer_scale = v != 0, 0);
+             else if (eq_ci(key, "LinearFilter")) bad = !parse_int(val, &v) || (s->linear_filter = v != 0, 0);
+             else if (eq_ci(key, "VSync")) bad = !parse_int(val, &v) || (s->vsync = v != 0, 0);
++            else if (eq_ci(key, "ShowFPS")) bad = !parse_int(val, &v) || (s->show_fps = v != 0, 0);
++            else if (eq_ci(key, "FrameMode")) {
++#ifdef ARCADE_STAGE_EFFECTS
++                bad = !parse_display_range(val, ARCADE_FRAME_MODE_COUNT - 1, &s->frame_mode);
++#else
++                if ((val[0] == '0' || val[0] == '1') && !val[1])
++                    s->frame_mode = val[0] - '0';
++                else bad = true;
++#endif
++            }
++            else if (eq_ci(key, "FrameColor")) bad = !parse_rgb24(val, &s->frame_rgb);
++            else if (eq_ci(key, "VisualFilter")) bad = !parse_display_range(val, ARCADE_FILTER_COUNT - 1, &s->visual_filter);
++            else if (eq_ci(key, "DisplayAspect")) bad = !parse_display_range(val, ARCADE_ASPECT_COUNT - 1, &s->display_aspect);
++            else if (eq_ci(key, "GridIntensity")) bad = !parse_display_range(val, 100, &s->grid_intensity);
++            else if (eq_ci(key, "ScanlineIntensity")) bad = !parse_display_range(val, 100, &s->scanline_intensity);
++            else if (eq_ci(key, "CrtIntensity")) bad = !parse_display_range(val, 100, &s->crt_intensity);
++#ifdef ARCADE_STAGE_EFFECTS
++            else if (eq_ci(key, "GameOutlines")) bad = !parse_display_range(val, 1, &s->game_outlines);
++            else if (eq_ci(key, "GameShadows")) bad = !parse_display_range(val, 1, &s->game_shadows);
++            else if (eq_ci(key, "ShadowIntensity")) bad = !parse_display_range(val, 100, &s->shadow_intensity);
++            else if (eq_ci(key, "GameBackgroundColor")) bad = !parse_rgb24(val, &s->game_background_rgb);
++#endif
++            else if (eq_ci(key, "TargetFPS")) {
++                bad = !parse_int(val, &v);
++                if (!bad) {
++                    if (v == 30 || v == 60 || v == 120 || v == 180) {
++#ifdef __ANDROID__
++                        s->fps_target = v == 120 ? 120 : 60;
++#else
++                        s->fps_target = v;
++#endif
++                    }
++                    else bad = true;
++                }
++            }
+             else if (eq_ci(key, "HdPackEnabled")) bad = !parse_int(val, &v) || (s->hdpack_enabled = v != 0, 0);
+             else if (eq_ci(key, "HdPackDir")) snprintf(s->hdpack_dir,sizeof s->hdpack_dir,"%s",val);
+             break;
+         case SEC_AUDIO:
+             if (eq_ci(key, "Volume")) bad = !parse_int(val, &v) || (s->volume = clampi(v, 0, 100), 0);
+             else if (eq_ci(key, "Enabled")) bad = !parse_int(val, &v) || (s->audio_enabled = v != 0, 0);
++            else if (eq_ci(key, "MusicEnabled")) bad = !parse_int(val, &v) || (s->music_enabled = v != 0, 0);
++            else if (eq_ci(key, "MusicVolume")) bad = !parse_int(val, &v) || (s->music_volume = clampi(v, 0, 100), 0);
+             break;
+         case SEC_LAUNCHER:
++#ifdef ARCADE_NATIVE_MENU
++            if (eq_ci(key, "Language")) {
++                if (eq_ci(val, "es")) s->arcade_language = ARCADE_LANGUAGE_SPANISH;
++                else if (eq_ci(val, "en")) s->arcade_language = ARCADE_LANGUAGE_ENGLISH;
++                else bad = true;
++                break;
++            }
++#endif
+             if (eq_ci(key, "SkipLauncher")) bad = !parse_int(val, &v) || (s->skip_launcher = v != 0, 0);
+             break;
+         case SEC_NETPLAY:
+@@ -210,12 +292,31 @@ bool cyc_settings_save(const CycSettings *s, const char *path, const CycSettings
+     fprintf(f, "[Display]\nWindowScale = %d\nFullscreen = %d\nIntegerScale = %d\nLinearFilter = %d\nVSync = %d\n",
+             s->window_scale, s->fullscreen, s->integer_scale, s->linear_filter, s->vsync);
+     fprintf(f,"HdPackEnabled = %d\nHdPackDir = %s\n",s->hdpack_enabled,s->hdpack_dir);
++    fprintf(f, "ShowFPS = %d\n", s->show_fps);
++    fprintf(f, "FrameMode = %d\nFrameColor = #%06X\n", s->frame_mode,
++            (unsigned)s->frame_rgb);
++    fprintf(f, "VisualFilter = %d\nGridIntensity = %d\n", s->visual_filter, s->grid_intensity);
++#ifdef __ANDROID__
++    fprintf(f, "DisplayAspect = %d\n", s->display_aspect);
++#endif
++    fprintf(f, "ScanlineIntensity = %d\nCrtIntensity = %d\n", s->scanline_intensity, s->crt_intensity);
++#ifdef ARCADE_STAGE_EFFECTS
++    fprintf(f, "GameOutlines = %d\n", s->game_outlines);
++    fprintf(f, "GameShadows = %d\n", s->game_shadows);
++    fprintf(f, "ShadowIntensity = %d\n", s->shadow_intensity);
++    fprintf(f, "GameBackgroundColor = #%06X\n", (unsigned)s->game_background_rgb);
++#endif
++    fprintf(f, "TargetFPS = %d\n", s->fps_target);
+     fprintf(f, "[Audio]\nEnabled = %d\nVolume = %d\n", s->audio_enabled, s->volume);
++    fprintf(f, "MusicEnabled = %d\nMusicVolume = %d\n", s->music_enabled, s->music_volume);
+     fprintf(f, "[Input]\n");
+     for (int p = 0; p < CYC_INPUT_PLAYERS; ++p)
+         fprintf(f, "Player%dSource = %d\nPlayer%dDevice = %s\nPlayer%dDeadzone = %d\n", p + 1, s->bind.source[p], p + 1,
+                 s->bind.device[p], p + 1, s->bind.deadzone[p]);
+     fprintf(f, "[Launcher]\nSkipLauncher = %d\n", s->skip_launcher);
++#ifdef ARCADE_NATIVE_MENU
++    fprintf(f, "Language = %s\n", s->arcade_language == ARCADE_LANGUAGE_ENGLISH ? "en" : "es");
++#endif
+     fprintf(f,"[Netplay]\nPlayerName = %s\n",s->netplay_player_name);
+     fprintf(f, "[Zapper]\nMouse = %d\nCrosshair = %d\n", s->zapper_mouse, s->zapper_crosshair);
+     fprintf(f, "[FDS]\n# on, off, or default (the game's own setting)\n");
+diff --git a/runner/cyc/cyc_settings.h b/runner/cyc/cyc_settings.h
+index 0d80d9d..23ece28 100644
+--- a/runner/cyc/cyc_settings.h
++++ b/runner/cyc/cyc_settings.h
+@@ -25,19 +25,40 @@
+ #include "cyc_input.h"
+ #include "../../common/nes_fds_hle.h"
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++#define CYC_DEFAULT_FRAME_RGB UINT32_C(0xFFB02B)
++#define CYC_DEFAULT_GAME_BACKGROUND_RGB UINT32_C(0x191919)
++#define CYC_DEFAULT_SHADOW_INTENSITY 60
++
+ typedef struct CycSettings {
+     int  window_scale;      /* 1..8 */
+     int  fullscreen;        /* 0 off, 1 borderless, 2 exclusive */
+     int  integer_scale;     /* bool */
+     int  linear_filter;     /* bool */
++    int  show_fps;          /* bool */
++    int  arcade_language;  /* 0: Spanish, 1: English */
++    int  frame_mode;        /* ArcadeFrameMode where the platform supports it */
++    uint32_t frame_rgb;     /* RGB24 */
++    int  visual_filter;     /* ARCADE_FILTER_* */
++    int  display_aspect;    /* ARCADE_ASPECT_* */
++    int  grid_intensity;     /* 0..100 */
++    int  scanline_intensity;
++    int  crt_intensity;
++    int  game_outlines;     /* bool: outlined terrain and sprites */
++    int  game_shadows;      /* bool: cast shadows on the backdrop */
++    int  shadow_intensity;  /* 0..100 */
++    uint32_t game_background_rgb; /* RGB24 */
++    int  fps_target;        /* 60, 120, 180 */
+     int  vsync;             /* bool: sync presents to the display refresh */
+     int  audio_enabled;     /* bool */
+     int  volume;            /* 0..100 */
++    int  music_enabled;     /* optional local soundtrack */
++    int  music_volume;      /* 0..100 before master volume */
+     int  skip_launcher;     /* bool */
+     char netplay_player_name[64]; /* [Netplay] PlayerName */
+     int  view_mode;         /* RECOMP_RUNTIME_UI_VIEW_* of a game that has view modes; 0 native */
+diff --git a/runner/cyc/cyc_sprite_capture.h b/runner/cyc/cyc_sprite_capture.h
+new file mode 100644
+index 0000000..4391b15
+--- /dev/null
++++ b/runner/cyc/cyc_sprite_capture.h
+@@ -0,0 +1,41 @@
++/* Presentation-only sprite provenance. Never part of HwPpu or its hash/ABI.
++ * Owners are host labels, not palette numbers or RGB matches. */
++#pragma once
++#include <stdint.h>
++#include <string.h>
++
++#ifdef ARCADE_STAGE_EFFECTS
++enum { CYC_SPRITE_OWNER_MAX = 63 }; /* Six owner bits and two color bits. */
++#else
++enum { CYC_SPRITE_OWNER_MAX = 2 };
++#endif
++
++typedef struct {
++    uint8_t oam_owner[64], secondary_owner[32], unit_owner[8], pipe[4];
++    uint8_t frame[256 * 240];
++} CycSpriteCapture;
++
++static inline void cyc_sprite_capture_reset(CycSpriteCapture *capture)
++{
++    memset(capture, 0, sizeof(*capture));
++}
++static inline void cyc_sprite_capture_shift(CycSpriteCapture *capture)
++{
++    capture->pipe[3] = capture->pipe[2];
++    capture->pipe[2] = capture->pipe[1];
++    capture->pipe[1] = capture->pipe[0];
++}
++static inline void cyc_sprite_capture_pixel(CycSpriteCapture *capture, unsigned owner, unsigned color)
++{
++#ifdef ARCADE_STAGE_EFFECTS
++    /* Keep the pattern index of visible unlabelled sprites for compositing. */
++    capture->pipe[0] = owner <= CYC_SPRITE_OWNER_MAX && color > 0 && color <= 3
++#else
++    capture->pipe[0] = owner > 0 && owner <= CYC_SPRITE_OWNER_MAX && color > 0 && color <= 3
++#endif
++        ? (uint8_t)((owner << 2) | color) : 0;
++}
++static inline void cyc_sprite_capture_output(CycSpriteCapture *capture, unsigned pixel)
++{
++    if (pixel < 256u * 240u) capture->frame[pixel] = capture->pipe[3];
++}
+diff --git a/runner/cyc/cyc_ui.h b/runner/cyc/cyc_ui.h
+index 49641ff..e8dc9b3 100644
+--- a/runner/cyc/cyc_ui.h
++++ b/runner/cyc/cyc_ui.h
+@@ -66,6 +66,9 @@ typedef struct {
+  * (cyc_session.h): the launcher's Mods screen, whose selection PLAY commits. */
+ int  cyc_ui_launcher(struct CycSettings *settings, const char *settings_path, const CycHostExtras *extras,
+                      const char **rom_path, bool fds, const CycFdsBiosLookup *bios, const void *mods);
++#ifdef ARCADE_NATIVE_MENU
++void cyc_sdl_save_settings(void);
++#endif
+ /* The launcher's BIOS verdict (recomp-ui GameInfo.bios_verify_for_rom), ctx
+  * the lookup above. */
+ struct RecompLauncherCBiosVerify;
+@@ -77,6 +80,7 @@ bool cyc_ui_init(SDL_Window *win, SDL_Renderer *ren, const CycUiHost *host);
+ void cyc_ui_shutdown(void);
+ void cyc_ui_process_event(const union SDL_Event *ev);   /* ImGui's view of every event */
+ bool cyc_ui_menu_open(void);
++bool cyc_ui_text_input_active(void);
+ void cyc_ui_toggle_menu(void);
+ /* Menu navigation (RecompRuntimeUiInput values). */
+ void cyc_ui_nav(int input, bool repeat);
+@@ -84,7 +88,7 @@ void cyc_ui_nav(int input, bool repeat);
+ void cyc_ui_set_toast(const char *title, const char *body);
+ /* Draw the menu and the toast over what the renderer holds (the picture and
+  * any dev bar), at the window's full resolution. */
+-void cyc_ui_render(void);
++void cyc_ui_render(bool intro, bool english);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/runner/cyc/cyc_ui_imgui.cpp b/runner/cyc/cyc_ui_imgui.cpp
+index 6c75cf1..b6ec8b5 100644
+--- a/runner/cyc/cyc_ui_imgui.cpp
++++ b/runner/cyc/cyc_ui_imgui.cpp
+@@ -4,14 +4,19 @@
+ // texture is copied to the renderer, at the window's full resolution: the
+ // picture itself (cyc_frame_argb, screenshots, hashes) never contains it.
+ #include "cyc_ui.h"
++#include "cyc_ui_pointer.h"
+ 
+ #include "recomp_runtime_ui.h"
+ 
+ #include <SDL.h>
++#ifdef __ANDROID__
++#include <SDL_system.h>
++#endif
+ 
+ #include "imgui.h"
+ #include "imgui_impl_sdl2.h"
+ #include "imgui_impl_sdlrenderer2.h"
++#include "arcade_menu_canvas.h"
+ 
+ #include <cstdio>
+ 
+@@ -24,6 +29,7 @@ RecompRuntimeUi *cyc_ui_runtime(void);
+ 
+ namespace {
+ ImGuiContext *s_ctx;
++ImFont *s_arcade_font;
+ SDL_Renderer *s_ren;
+ bool s_ready;
+ }
+@@ -38,8 +44,76 @@ extern "C" bool cyc_ui_init(SDL_Window *win, SDL_Renderer *ren, const CycUiHost
+     s_ctx = ImGui::CreateContext();
+     ImGui::SetCurrentContext(s_ctx);
+     ImGuiIO &io = ImGui::GetIO();
++    if (recomp_runtime_ui_uses_console_input(cyc_ui_runtime()))
++        io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
++    /* ARCADE_FIXED_MENU_V070: geometry is computed for the current window. */
+     io.IniFilename = nullptr;
+     io.LogFilename = nullptr;
++    /* ARCADE_PIXEL_FONT_V050 */
++    ImFontConfig arcade_font_config;
++    arcade_font_config.OversampleH = 1;
++    arcade_font_config.OversampleV = 1;
++    arcade_font_config.PixelSnapH = true;
++
++    ImFont *arcade_font = nullptr;
++#ifdef __ANDROID__
++    const char *arcade_base = SDL_AndroidGetInternalStoragePath();
++    const char *separator = "/";
++#else
++    char *arcade_base = SDL_GetBasePath();
++    const char *separator = "";
++#endif
++
++    if (arcade_base) {
++        char arcade_path[2048];
++
++        int n = std::snprintf(
++            arcade_path,
++            sizeof(arcade_path),
++            "%s%sassets/fonts/PixelifySans.ttf",
++            arcade_base, separator
++        );
++
++        char menu_font_path[2048];
++        const int menu_length = std::snprintf(menu_font_path, sizeof(menu_font_path),
++            "%s%sassets/fonts/Super Mario Bros. NES.ttf", arcade_base, separator);
++#ifndef __ANDROID__
++        SDL_free(arcade_base);
++#endif
++
++        if (n > 0 && n < (int)sizeof(arcade_path)) {
++            arcade_font = io.Fonts->AddFontFromFileTTF(
++                arcade_path,
++                17.0f,
++                &arcade_font_config,
++                io.Fonts->GetGlyphRangesDefault()
++            );
++            if (recomp_runtime_ui_uses_console_input(cyc_ui_runtime())) {
++                const char* pause_path = arcade_font ? arcade_path : nullptr;
++                if (menu_length > 0 && menu_length < (int)sizeof(menu_font_path)) {
++                    if (FILE* menu_file = std::fopen(menu_font_path, "rb")) {
++                        std::fclose(menu_file);
++                        if (!arcade_font) io.Fonts->AddFontDefault();
++                        pause_path = menu_font_path;
++                    }
++                }
++                ImFontConfig pause_config = arcade_font_config;
++                std::snprintf(pause_config.Name, sizeof(pause_config.Name), "%s", "Arcade Pause");
++                if (pause_path)
++                    s_arcade_font = io.Fonts->AddFontFromFileTTF(pause_path, 36.0f, &pause_config,
++                                                 io.Fonts->GetGlyphRangesDefault());
++            }
++        }
++    }
++
++    if (arcade_font) {
++        std::fprintf(stderr,
++            "[arcade ui] fuente Pixelify Sans cargada\n");
++    } else {
++        if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();
++        std::fprintf(stderr,
++            "[arcade ui] fuente no disponible; usando fuente normal\n");
++    }
+     ImGui::StyleColorsDark();
+     if (!ImGui_ImplSDL2_InitForSDLRenderer(win, ren)) {
+         std::fprintf(stderr, "cyc ui: ImGui SDL2 platform initialization failed\n");
+@@ -67,6 +141,7 @@ extern "C" void cyc_ui_shutdown(void)
+         ImGui_ImplSDL2_Shutdown();
+         ImGui::DestroyContext(s_ctx);
+         s_ctx = nullptr;
++        s_arcade_font = nullptr;
+         s_ready = false;
+     }
+     cyc_ui_menu_destroy();
+@@ -75,32 +150,88 @@ extern "C" void cyc_ui_shutdown(void)
+ extern "C" void cyc_ui_process_event(const SDL_Event *ev)
+ {
+     if (!s_ready) return;
++    if (recomp_runtime_ui_uses_console_input(cyc_ui_runtime()) &&
++        (ev->type == SDL_MOUSEMOTION || ev->type == SDL_MOUSEBUTTONDOWN ||
++         ev->type == SDL_MOUSEBUTTONUP || ev->type == SDL_MOUSEWHEEL))
++        return;
+     ImGui::SetCurrentContext(s_ctx);
+-    ImGui_ImplSDL2_ProcessEvent(ev);
++    const SDL_Event window_event = cyc_ui_pointer_window_event(s_ren, ev);
++    /* The SDL ImGui backend does not read the coordinates on button events.
++     * Supply them as well so a click without a preceding motion event uses
++     * the same window coordinate system as a drag and the idle fallback. */
++    if ((window_event.type == SDL_MOUSEBUTTONDOWN || window_event.type == SDL_MOUSEBUTTONUP) &&
++        window_event.button.windowID == SDL_GetWindowID(SDL_RenderGetWindow(s_ren)))
++        ImGui::GetIO().AddMousePosEvent((float)window_event.button.x, (float)window_event.button.y);
++    ImGui_ImplSDL2_ProcessEvent(&window_event);
+ }
+ 
+-extern "C" void cyc_ui_render(void)
++extern "C" void cyc_ui_render(bool intro, bool english)
+ {
+     RecompRuntimeUi *ui = cyc_ui_runtime();
+     if (!s_ready || !ui) return;
+-    if (!recomp_runtime_ui_is_open(ui) && !recomp_runtime_ui_toast_visible(ui)) return;
++    if (!intro && !recomp_runtime_ui_is_open(ui) && !recomp_runtime_ui_toast_visible(ui)) return;
+     cyc_ui_menu_refresh();
+     // The picture uses a logical size; the menu uses the whole drawable, then
+     // the picture's logical size and viewport come back for the next frame.
+     int lw = 0, lh = 0;
+     SDL_Rect viewport{};
++    float scale_x, scale_y;
+     SDL_RenderGetLogicalSize(s_ren, &lw, &lh);
++    SDL_RenderGetScale(s_ren, &scale_x, &scale_y);
++    SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
+     SDL_RenderGetViewport(s_ren, &viewport);
++    SDL_RenderSetScale(s_ren, scale_x, scale_y);
++    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++#if SDL_VERSION_ATLEAST(2, 0, 18)
++    if (lw > 0 && lh > 0) {
++        SDL_RenderLogicalToWindow(s_ren, 0.0f, 0.0f, &x0, &y0);
++        SDL_RenderLogicalToWindow(s_ren, static_cast<float>(lw), static_cast<float>(lh), &x1, &y1);
++    }
++#endif
+     SDL_RenderSetLogicalSize(s_ren, 0, 0);
+     SDL_RenderSetViewport(s_ren, nullptr);
+     ImGui::SetCurrentContext(s_ctx);
++    /* Poll controllers for modal editors while the host's ordinary menu
++     * navigation and hotkeys are suspended. */
++    if (recomp_runtime_ui_uses_console_input(ui)) {
++        ImGuiIO &io = ImGui::GetIO();
++        if (recomp_runtime_ui_wants_text_input(ui))
++            io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
++        else
++            io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
++    }
+     ImGui_ImplSDLRenderer2_NewFrame();
+     ImGui_ImplSDL2_NewFrame();
+     ImGui::NewFrame();
+-    recomp_runtime_ui_render_imgui(ui);
++    if (intro && !recomp_runtime_ui_is_open(ui)) {
++        const char *const spanish[] = {
++            "DONKEY KONG TIENE A PAULINE.",
++            "ESQUIVA LOS BARRILES",
++            "Y SUBE A RESCATARLA."
++        };
++        const char *const english_lines[] = {
++            "DONKEY KONG HAS PAULINE.",
++            "DODGE THE BARRELS",
++            "AND CLIMB UP TO RESCUE HER."
++        };
++        const char *const *lines = english ? english_lines : spanish;
++        const ArcadeMenuCanvas canvas = ArcadeMenuCanvas::inside(
++            ImVec2(0, 0), ImGui::GetIO().DisplaySize, ImGui::GetBackgroundDrawList(),
++            s_arcade_font ? s_arcade_font : ImGui::GetFont());
++        if (canvas.scale > 0.0f) {
++            canvas.text(lines[0], canvas.middle, 403, canvas.white, 0.5f, 28);
++            canvas.text(lines[1], canvas.middle, 461, canvas.white, 0.5f, 28);
++            canvas.text(lines[2], canvas.middle, 497, canvas.white, 0.5f, 28);
++        }
++    }
++    recomp_runtime_ui_render_imgui_in_rect(ui, static_cast<float>(x0), static_cast<float>(y0),
++        static_cast<float>(x1 - x0), static_cast<float>(y1 - y0));
+     ImGui::Render();
+     ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), s_ren);
+     SDL_RenderSetLogicalSize(s_ren, lw, lh);
++    // Restore the exact picture viewport, including any inset for the frame.
++    SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
+     SDL_RenderSetViewport(s_ren, &viewport);
++    SDL_RenderSetScale(s_ren, scale_x, scale_y);
+     SDL_SetRenderDrawBlendMode(s_ren, SDL_BLENDMODE_NONE);
+ }
+diff --git a/runner/cyc/cyc_ui_launcher.c b/runner/cyc/cyc_ui_launcher.c
+index 8d1ae45..cd6a0ea 100644
+--- a/runner/cyc/cyc_ui_launcher.c
++++ b/runner/cyc/cyc_ui_launcher.c
+@@ -7,7 +7,17 @@
+  * every controller button and host shortcut, keyboard and controller.
+  */
+ #include "cyc_ui.h"
++#ifdef ARCADE_NATIVE_MENU
++#include "arcade_language.h"
++#include "native_menu.h"
++#include "native_title_audio.h"
++#endif
+ #include "cyc_settings.h"
++#include "cyc_arcade_aspect.h"
++#include "cyc_arcade_filter.h"
++#ifdef ARCADE_STAGE_EFFECTS
++#include "arcade_frame.h"
++#endif
+ #include "cyc_diagnostics.h"
+ 
+ #include "cyc_input.h"
+@@ -45,18 +55,39 @@ _Static_assert(CYC_SC_COUNT <= RECOMP_LAUNCHER_MAX_ASSIST_BINDINGS, "shortcuts")
+ /* The shortcuts the launcher lists, in its order: Disk only for a disk program. */
+ static int shortcut_list(bool fds, int out[CYC_SC_COUNT])
+ {
+-    int n = 0;
+-    for (int i = 0; i < CYC_SC_COUNT; ++i)
+-        if (i != CYC_SC_DISK || fds) out[n++] = i;
+-    return n;
+-}
++    /* Arcade Bros v0.6: solo dos atajos configurables. */
++    (void)fds;
++
++    out[0] = CYC_SC_MENU;
++    out[1] = CYC_SC_FULLSCREEN;
+ 
++    return 2;
++}
+ static void to_launcher(const CycSettings *s, RecompLauncherCSettings *io, const int *shortcuts, int count)
+ {
+     io->window_scale = s->window_scale;
+     io->fullscreen = s->fullscreen;
+     io->integer_scale = s->integer_scale;
+     io->linear_filter = s->linear_filter;
++    /* ARCADE_OPTIONS_V070: shared with the in-game settings. */
++    io->arcade_language = s->arcade_language;
++    io->arcade_show_fps = s->show_fps;
++    io->arcade_display_aspect = s->display_aspect;
++    io->arcade_frame_mode = s->frame_mode;
++    io->arcade_frame_rgb = s->frame_rgb;
++    io->arcade_visual_filter = s->visual_filter;
++    io->arcade_grid_intensity = s->grid_intensity;
++    io->arcade_scanline_intensity = s->scanline_intensity;
++    io->arcade_crt_intensity = s->crt_intensity;
++#ifdef ARCADE_STAGE_EFFECTS
++    io->arcade_game_outlines = s->game_outlines;
++    io->arcade_game_shadows = s->game_shadows;
++    io->arcade_shadow_intensity = s->shadow_intensity;
++    io->arcade_game_background_rgb = s->game_background_rgb;
++#endif
++    io->arcade_target_fps = s->fps_target;
++    io->arcade_music_enabled = s->music_enabled;
++    io->arcade_music_volume = s->music_volume;
+     /* The host's 1/0 predates the setting: always transfer an opinion, so the
+      * row shows ours rather than the model's ON seed. */
+     io->vsync = s->vsync ? RECOMP_LAUNCHER_VSYNC_ON : RECOMP_LAUNCHER_VSYNC_OFF;
+@@ -94,6 +125,44 @@ static void from_launcher(const RecompLauncherCSettings *io, CycSettings *s, con
+     s->fullscreen = io->fullscreen < 0 ? 0 : io->fullscreen > 2 ? 2 : io->fullscreen;
+     s->integer_scale = io->integer_scale != 0;
+     s->linear_filter = io->linear_filter != 0;
++    s->arcade_language = io->arcade_language;
++    s->show_fps = io->arcade_show_fps != 0;
++    if (arcade_aspect_valid(io->arcade_display_aspect))
++        s->display_aspect = io->arcade_display_aspect;
++#ifdef ARCADE_STAGE_EFFECTS
++    if (io->arcade_frame_mode >= ARCADE_FRAME_OFF &&
++        io->arcade_frame_mode < ARCADE_FRAME_MODE_COUNT)
++#else
++    if (io->arcade_frame_mode == 0 || io->arcade_frame_mode == 1)
++#endif
++        s->frame_mode = io->arcade_frame_mode;
++    if (io->arcade_frame_rgb <= UINT32_C(0xFFFFFF))
++        s->frame_rgb = io->arcade_frame_rgb;
++    if (arcade_filter_valid(io->arcade_visual_filter))
++        s->visual_filter = io->arcade_visual_filter;
++    if (io->arcade_grid_intensity >= 0 && io->arcade_grid_intensity <= 100)
++        s->grid_intensity = io->arcade_grid_intensity;
++    if (io->arcade_scanline_intensity >= 0 && io->arcade_scanline_intensity <= 100)
++        s->scanline_intensity = io->arcade_scanline_intensity;
++    if (io->arcade_crt_intensity >= 0 && io->arcade_crt_intensity <= 100)
++        s->crt_intensity = io->arcade_crt_intensity;
++#ifdef ARCADE_STAGE_EFFECTS
++    s->game_outlines = io->arcade_game_outlines != 0;
++    s->game_shadows = io->arcade_game_shadows != 0;
++    if (io->arcade_shadow_intensity >= 0 && io->arcade_shadow_intensity <= 100)
++        s->shadow_intensity = io->arcade_shadow_intensity;
++    if (io->arcade_game_background_rgb <= UINT32_C(0xFFFFFF))
++        s->game_background_rgb = io->arcade_game_background_rgb;
++#endif
++    s->music_enabled = io->arcade_music_enabled != 0;
++    s->music_volume = io->arcade_music_volume < 0 ? 0 : io->arcade_music_volume > 100 ? 100 : io->arcade_music_volume;
++#ifdef __ANDROID__
++    s->fps_target = io->arcade_target_fps == 120 ? 120 : 60;
++#else
++    const int target = io->arcade_target_fps;
++    s->fps_target = (target == 30 || target == 60 || target == 120 || target == 180)
++        ? target : 60;
++#endif
+     /* SDL2 cannot do adaptive (no swap-interval API on the 2D renderer), so
+      * Adaptive and On both mean synced presents. */
+     s->vsync = io->vsync == RECOMP_LAUNCHER_VSYNC_ON || io->vsync == RECOMP_LAUNCHER_VSYNC_ADAPTIVE;
+@@ -170,6 +239,14 @@ static const char *stem_of(const char *path, char *out, size_t n)
+     return out;
+ }
+ 
++#ifdef ARCADE_NATIVE_MENU
++static void arcade_save_language(void *context, int language)
++{
++    CycSettings *settings = context;
++    settings->arcade_language = language;
++    cyc_sdl_save_settings();
++}
++#endif
+ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycHostExtras *extras,
+                     const char **rom_path, bool fds, const CycFdsBiosLookup *bios, const void *mods)
+ {
+@@ -199,11 +276,30 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
+     }
+ 
+     memset(&gi, 0, sizeof(gi));
++#ifdef ARCADE_NATIVE_MENU
++    gi.arcade_save_language = arcade_save_language;
++    gi.arcade_language_context = settings;
++#endif
+     launcher_profile_apply("nes", &gi);
+     if (cyc_native_display_name) snprintf(name, sizeof(name), "%s", cyc_native_display_name);
+     else if (cyc_native_program_name) snprintf(name, sizeof(name), "%s", cyc_native_program_name);
+     else stem_of(*rom_path ? *rom_path : "NES", name, sizeof(name));
+-    gi.name = name;
++    static char titulo_port[320];
++
++snprintf(titulo_port, sizeof(titulo_port),
++         "%s por JojitaGamerHD", name);
++
++gi.name = titulo_port;
++gi.credits_text =
++    "PORT DESARROLLADO POR\n"
++    "JOJITAGAMERHD\n\n"
++    "JUEGO ORIGINAL: MARIO BROS.\n"
++    "(1983) - NINTENDO\n\n"
++    "HERRAMIENTAS UTILIZADAS\n\n"
++    "NESRECOMP:     MATTHEW STANLEY\n"
++    "RECOMP-UI: RETROPORTINGTOOLKIT\n\n"
++    "PROYECTO INDEPENDIENTE, NO\n"
++    "AFILIADO A NINTENDO";
+ #ifdef NES_HOST_HAS_RECOMP_UI
+     gi.netplay=nes_host_lobby_init(name,*rom_path);
+     gi.netplay_supported=gi.netplay!=NULL;
+@@ -225,6 +321,20 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
+      * it (psx is the only console that sets this today). The host builds its
+      * renderer with SDL_RENDERER_PRESENTVSYNC when the setting is on. */
+     gi.has_vsync = 1;
++    gi.has_arcade_settings = 1;
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_menu_active()) {
++        gi.arcade_menu_action = arcade_menu_action;
++        gi.arcade_rom_ready = arcade_menu_rom_ready();
++        gi.arcade_menu_attract = arcade_title_audio_update;
++        gi.arcade_menu_dismiss_demo = arcade_title_audio_restart;
++        arcade_title_audio_restart();
++        gi.shared_window = arcade_menu_window();
++        gi.netplay = NULL;
++        gi.netplay_supported = 0;
++        gi.host_persists_paths = 1;
++    }
++#endif
+     /* a game's view modes are a runtime-menu row (live), not a launcher toggle */
+     gi.widescreen_supported = 0;
+     (void)extras;
+@@ -256,6 +366,8 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
+     if (cut) snprintf(cut + 1, sizeof(rom_cache) - (size_t)(cut + 1 - rom_cache), "rom.cfg");
+     else snprintf(rom_cache, sizeof(rom_cache), "rom.cfg");
+     gi.rom_cache_path = rom_cache;
++    /* ARCADE_BOXART_V060 */
++    gi.boxart_path = "assets/img/arcade_bros_1983.png";
+     gi.settings_bindings = 1;         /* every binding is the host's (config.ini) */
+     /* The Mods screen (a game built with mods; recomp-ui's RECOMP_UI_ENABLE_MODS). */
+     gi.mods = (const RecompLauncherCModProvider *)cyc_diagnostics_provider(mods);
+@@ -302,21 +414,39 @@ int cyc_ui_launcher(CycSettings *settings, const char *settings_path, const CycH
+     }
+ #endif
+     char title[300];
+-    snprintf(title, sizeof(title), "%s - Launcher", name);
++    snprintf(title, sizeof(title), "%s", name);
+ #ifdef RECOMP_LAUNCHER_HAS_PRESERVE_SDL
+     recomp_launcher_set_preserve_sdl(1);
+ #endif
+     out_rom[0] = 0;
+     cyc_diagnostics_note("entering launcher");
+     int act = recomp_launcher_run_window(title, &io, &gi, ".", *rom_path ? *rom_path : "", out_rom, sizeof(out_rom));
++#ifdef ARCADE_NATIVE_MENU
++    if (gi.arcade_menu_attract) arcade_title_audio_stop();
++#endif
+     cyc_diagnostics_note("launcher returned action=%d", act);
+     /* The edits come back whichever way the launcher closed. */
+     from_launcher(&io, settings, shortcuts, count);
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_menu_active()) {
++        settings->fullscreen = settings->fullscreen ? 1 : 0;
++        settings->linear_filter = false;
++    }
++#endif
+ #ifdef NES_HOST_HAS_RECOMP_UI
+     if(act==RECOMP_LAUNCHER_RESULT_LAUNCH && io.netplay_launch.enabled) {
+         NesNetplayConfig cfg;
+         if(nes_host_lobby_config_from_launch(&io.netplay_launch,&cfg))nes_netplay_set_pending_config(&cfg);
+     }
++#endif
++#ifdef ARCADE_NATIVE_MENU
++    if (arcade_menu_active()) {
++        if (act == RECOMP_LAUNCHER_RESULT_LAUNCH) {
++            *rom_path = arcade_menu_rom();
++            return *rom_path ? 0 : 2;
++        }
++        return act == RECOMP_LAUNCHER_RESULT_QUIT ? 1 : 2;
++    }
+ #endif
+     if (act == RECOMP_LAUNCHER_RESULT_LAUNCH && out_rom[0]) *rom_path = out_rom;
+     return act == RECOMP_LAUNCHER_RESULT_LAUNCH ? 0 : act == RECOMP_LAUNCHER_RESULT_QUIT ? 1 : 2;
+diff --git a/runner/cyc/cyc_ui_menu.c b/runner/cyc/cyc_ui_menu.c
+index f52abd0..b19550d 100644
+--- a/runner/cyc/cyc_ui_menu.c
++++ b/runner/cyc/cyc_ui_menu.c
+@@ -7,6 +7,11 @@
+  */
+ #include "cyc_ui.h"
+ #include "cyc_settings.h"
++#include "cyc_arcade_aspect.h"
++#include "cyc_arcade_filter.h"
++#ifdef ARCADE_STAGE_EFFECTS
++#include "arcade_frame.h"
++#endif
+ 
+ #include "cyc_core.h"
+ #include "cyc_disk_action.h"
+@@ -43,7 +48,9 @@ static char s_axis_desc[MAX_AXES][160];
+ static char s_shortcut_label[CYC_SC_COUNT][96];
+ static char s_axis_key[MAX_AXES][24];
+ static char s_shortcut_key[CYC_SC_COUNT][24];
++#ifndef __ANDROID__
+ static uint64_t s_quit_armed;
++#endif
+ 
+ /* ---- Mods: every feature of the mod runtime's catalog (cyc_session.h), with
+  * its options, edited live. A change goes to the runtime (the same calls the
+@@ -220,6 +227,18 @@ static int mod_enabled(const ModRow *m)
+ static const char *const HLE_CHOICES[] = { "Game default", "On", "Off" };
+ static const int HLE_VALUES[] = { -1, 1, 0 };
+ 
++static const char *const ARCADE_FPS_CHOICES[] = {
++#ifdef __ANDROID__
++    "60 FPS", "120 FPS"
++#else
++    "30 FPS", "60 FPS", "120 FPS", "180 FPS"
++#endif
++};
++#ifdef __ANDROID__
++static const int ARCADE_FPS_VALUES[] = {60, 120};
++#else
++static const int ARCADE_FPS_VALUES[] = {30, 60, 120, 180};
++#endif
+ static bool is_key(const RecompRuntimeUiItem *it, const char *k) { return it->key && !strcmp(it->key, k); }
+ static bool game_row(const RecompRuntimeUiItem *it)
+ {
+@@ -252,6 +271,137 @@ static void add(const char *key, const char *section, const char *label, const c
+     it->choice_values = values;
+ }
+ 
++#ifdef ARCADE_NATIVE_MENU
++#include "arcade_language.h"
++
++static const char *const s_source_keys[] = { "cyc.controls.source.1", "cyc.controls.source.2" };
++static const char *const s_deadzone_keys[] = { "cyc.controls.deadzone.1", "cyc.controls.deadzone.2" };
++
++static int *arcade_control_setting(const RecompRuntimeUiItem *it)
++{
++    for (int player = 0; player < 2; ++player) {
++        if (is_key(it, s_source_keys[player])) return &s_host.settings->bind.source[player];
++        if (is_key(it, s_deadzone_keys[player])) return &s_host.settings->bind.deadzone[player];
++    }
++    return NULL;
++}
++
++static void arcade_pause_back(const char *page)
++{
++    add("cyc.arcade.back", page, "Volver", NULL, RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
++}
++
++static void arcade_pause_append(const RecompRuntimeUiItem *items, size_t count,
++                                const char *category, const char *path)
++{
++    for (size_t i = 0; i < count && s_item_count < sizeof(s_items) / sizeof(s_items[0]); ++i) {
++        const char *section = items[i].section;
++        bool match = category ? section && strcmp(section, category) == 0
++            : !section || (strcmp(section, "Audio") != 0 && strcmp(section, "Colores") != 0);
++        if (match) {
++            s_items[s_item_count] = items[i];
++            s_items[s_item_count++].section = path;
++        }
++    }
++}
++
++static void arcade_pause_options(const CycHostExtras *extras)
++{
++    static const char *const fullscreen[] = { "Ventana", "Pantalla completa" };
++    static const char *const frames[] = { "Desactivado", "Clásico"
++#ifdef ARCADE_STAGE_EFFECTS
++        , "Gabinete", "Pixelado", "Metálico"
++#endif
++    };
++    enum { frame_count = sizeof(frames) / sizeof(frames[0]) };
++#ifdef ARCADE_STAGE_EFFECTS
++    static const char *const outlines[] = { "DESACTIVADO", "ACTIVADO" };
++#endif
++    static const char *const devices[] = { "Desactivado", "Teclado", "Mando" };
++    static const char *const player_pages[] = {
++        "Pausa/Opciones/Controles/Jugador 1", "Pausa/Opciones/Controles/Jugador 2"
++    };
++    static const char *const view_labels[] = { "Nativo", "16:9 fijo", "Adaptativo" };
++    static const char *view_choices[3];
++    static int view_values[3];
++    const char *audio = "Pausa/Opciones/Audio";
++    const char *graphics = "Pausa/Opciones/Gráficos";
++    const char *colors = "Pausa/Opciones/Colores";
++
++    RecompRuntimeUiItem extras_items[sizeof(s_items) / sizeof(s_items[0])];
++    const size_t extras_count = s_item_count;
++    memcpy(extras_items, s_items, extras_count * sizeof(s_items[0]));
++    s_item_count = 0;
++
++    add(RECOMP_RUNTIME_UI_KEY_RESUME, "Pausa", "Reanudar", NULL,
++        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
++    add(RECOMP_RUNTIME_UI_KEY_AUDIO, audio, "Audio del juego", NULL,
++        RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
++    add(RECOMP_RUNTIME_UI_KEY_VOLUME, audio, "Volumen", NULL,
++        RECOMP_RUNTIME_UI_INT, 0, 100, 5, NULL, 0, NULL);
++    arcade_pause_append(extras_items, extras_count, "Audio", audio);
++    arcade_pause_back(audio);
++
++    for (int player = 0; player < 2; ++player) {
++        add(s_source_keys[player], player_pages[player], "Dispositivo", NULL,
++            RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, devices, 3, NULL);
++        add(s_deadzone_keys[player], player_pages[player], "Zona muerta (%)", NULL,
++            RECOMP_RUNTIME_UI_INT, 0, 100, 5, NULL, 0, NULL);
++        arcade_pause_back(player_pages[player]);
++    }
++    arcade_pause_back("Pausa/Opciones/Controles");
++
++    add(RECOMP_RUNTIME_UI_KEY_FULLSCREEN, graphics, "Modo de pantalla", NULL,
++        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, fullscreen, 2, NULL);
++#ifdef __ANDROID__
++    add(ARCADE_ASPECT_KEY, graphics, "Relación de aspecto", NULL,
++        RECOMP_RUNTIME_UI_CHOICE, 0, ARCADE_ASPECT_COUNT - 1, 1,
++        arcade_aspect_names, ARCADE_ASPECT_COUNT, NULL);
++#endif
++    add(RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE, graphics, "Escalado entero", NULL,
++        RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
++    if (extras && extras->view_modes && extras->set_view_mode) {
++        const unsigned modes = extras->view_modes | RECOMP_RUNTIME_UI_VIEW_MODE_NATIVE;
++        size_t count = 0;
++        for (int mode = 0; mode < 3; ++mode) {
++            if (!(modes & (1u << mode))) continue;
++            view_values[count] = mode;
++            view_choices[count++] = view_labels[mode];
++        }
++        add(RECOMP_RUNTIME_UI_KEY_VIEW_MODE, graphics, "Modo de vista", NULL,
++            RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, view_choices, count, view_values);
++    }
++    arcade_pause_append(extras_items, extras_count, NULL, graphics);
++    add("cyc.arcade.frame_mode", graphics, "Marco", NULL,
++        RECOMP_RUNTIME_UI_CHOICE, 0, frame_count - 1, 1, frames, frame_count, NULL);
++    add("cyc.arcade.frame_rgb", graphics, "Color del marco", NULL,
++        RECOMP_RUNTIME_UI_COLOR, 0, 0xffffff, 1, NULL, 0, NULL);
++    add("cyc.arcade.visual_filter", graphics, "Filtro visual", NULL,
++        RECOMP_RUNTIME_UI_CHOICE, 0, ARCADE_FILTER_COUNT - 1, 1,
++        arcade_filter_names, ARCADE_FILTER_COUNT, NULL);
++    add(ARCADE_FILTER_INTENSITY_KEY, graphics, "Intensidad", NULL,
++        RECOMP_RUNTIME_UI_INT, 0, 100, 5, NULL, 0, NULL);
++#ifdef ARCADE_STAGE_EFFECTS
++    add("cyc.arcade.game_outlines", graphics, "Bordes del juego", NULL,
++        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, outlines, 2, NULL);
++    add("cyc.arcade.game_shadows", graphics, "Sombras del juego", NULL,
++        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, outlines, 2, NULL);
++    add("cyc.arcade.shadow_intensity", graphics, "Nivel de sombras", NULL,
++        RECOMP_RUNTIME_UI_INT, 0, 100, 5, NULL, 0, NULL);
++    add("cyc.arcade.game_background_rgb", graphics, "Color del fondo", NULL,
++        RECOMP_RUNTIME_UI_COLOR, 0, 0xffffff, 1, NULL, 0, NULL);
++#endif
++    arcade_pause_back(graphics);
++
++    arcade_pause_append(extras_items, extras_count, "Colores", colors);
++    arcade_pause_back(colors);
++    const char *language = "Pausa/Opciones/Idioma";
++    add(ARCADE_LANGUAGE_KEY, language, "Idioma", NULL, RECOMP_RUNTIME_UI_CHOICE,
++        0, ARCADE_LANGUAGE_COUNT - 1, 1, arcade_language_names, ARCADE_LANGUAGE_COUNT, NULL);
++    arcade_pause_back(language);
++    arcade_pause_back("Pausa/Opciones");
++}
++#endif
+ /* Refresh every row whose text follows the machine (before each draw). */
+ static void refresh(void)
+ {
+@@ -298,12 +448,45 @@ static int get_value(void *ctx, const RecompRuntimeUiItem *it, int *out)
+     (void)ctx;
+     const CycSettings *s = s_host.settings;
+     const CycHostExtras *x = s_host.extras;
+-    if (is_key(it, RECOMP_RUNTIME_UI_KEY_FULLSCREEN)) *out = s->fullscreen;
+-    else if (is_key(it, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE)) *out = s->window_scale;
++#ifdef ARCADE_NATIVE_MENU
++    const int *control = arcade_control_setting(it);
++    if (control) { *out = *control; return 1; }
++#endif
++    if (is_key(it, RECOMP_RUNTIME_UI_KEY_FULLSCREEN)) {
++#ifdef __ANDROID__
++        *out = 1;
++#else
++        *out = it->maximum == 1 ? (s->fullscreen != 0) : s->fullscreen;
++#endif
++    } else if (is_key(it, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE)) *out = s->window_scale;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE)) *out = s->integer_scale;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER)) *out = s->linear_filter;
++#ifdef ARCADE_NATIVE_MENU
++    else if (is_key(it, ARCADE_LANGUAGE_KEY)) *out = s->arcade_language;
++    else if (is_key(it, ARCADE_ASPECT_KEY)) *out = s->display_aspect;
++    else if (is_key(it, "cyc.arcade.visual_filter")) *out = s->visual_filter;
++    else if (is_key(it, ARCADE_FILTER_INTENSITY_KEY)) {
++        const int *value = arcade_filter_intensity(s->visual_filter, &s->grid_intensity,
++                                                 &s->scanline_intensity, &s->crt_intensity);
++        if (!value) return 0;
++        *out = *value;
++    }
++    else if (is_key(it, "cyc.arcade.frame_mode")) *out = s->frame_mode;
++    else if (is_key(it, "cyc.arcade.frame_rgb")) *out = (int)s->frame_rgb;
++#ifdef ARCADE_STAGE_EFFECTS
++    else if (is_key(it, "cyc.arcade.game_outlines")) *out = s->game_outlines;
++    else if (is_key(it, "cyc.arcade.game_shadows")) *out = s->game_shadows;
++    else if (is_key(it, "cyc.arcade.shadow_intensity")) *out = s->shadow_intensity;
++    else if (is_key(it, "cyc.arcade.game_background_rgb")) *out = (int)s->game_background_rgb;
++#endif
++#endif
++    else if (is_key(it, "cyc.arcade.show_fps")) *out = s->show_fps;
++    else if (is_key(it, "cyc.arcade.target_fps")) *out = s->fps_target;
++    else if (is_key(it, "cyc.arcade.vsync")) *out = s->vsync;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_AUDIO)) *out = s->audio_enabled;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VOLUME)) *out = s->volume;
++    else if (is_key(it, "cyc.arcade.music_enabled")) *out = s->music_enabled;
++    else if (is_key(it, "cyc.arcade.music_volume")) *out = s->music_volume;
+     else if (is_key(it, "cyc.zapper.mouse")) *out = s->zapper_mouse;
+     else if (is_key(it, "cyc.zapper.crosshair")) *out = s->zapper_crosshair;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) *out = x && x->get_view_mode ? x->get_view_mode(x->ctx) : s->view_mode;
+@@ -327,12 +510,85 @@ static int set_value(void *ctx, const RecompRuntimeUiItem *it, int v)
+     (void)ctx;
+     CycSettings *s = s_host.settings;
+     const CycHostExtras *x = s_host.extras;
++#ifdef ARCADE_NATIVE_MENU
++    if (is_key(it, ARCADE_LANGUAGE_KEY)) {
++        if (!arcade_language_valid(v)) return 0;
++        s->arcade_language = v;
++        return 1;
++    }
++    int *control = arcade_control_setting(it);
++    if (control) {
++        if (v < it->minimum || v > it->maximum) return 0;
++        *control = v;
++        if (s_host.apply) s_host.apply();
++        return 1;
++    }
++#endif
+     if (is_key(it, RECOMP_RUNTIME_UI_KEY_FULLSCREEN)) s->fullscreen = v < 0 ? 0 : v > 2 ? 2 : v;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE)) s->window_scale = v < 1 ? 1 : v > 8 ? 8 : v;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE)) s->integer_scale = v != 0;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_LINEAR_FILTER)) s->linear_filter = v != 0;
++#ifdef ARCADE_NATIVE_MENU
++    else if (is_key(it, ARCADE_ASPECT_KEY)) {
++        if (!arcade_aspect_valid(v)) return 0;
++        s->display_aspect = v;
++    }
++    else if (is_key(it, "cyc.arcade.visual_filter")) {
++        if (!arcade_filter_valid(v)) return 0;
++        s->visual_filter = v;
++        return 1;
++    }
++    else if (is_key(it, ARCADE_FILTER_INTENSITY_KEY)) {
++        int *value = arcade_filter_intensity(s->visual_filter, &s->grid_intensity,
++                                           &s->scanline_intensity, &s->crt_intensity);
++        if (!value || v < 0 || v > 100) return 0;
++        *value = v;
++        return 1;
++    }
++    else if (is_key(it, "cyc.arcade.frame_mode")) {
++#ifdef ARCADE_STAGE_EFFECTS
++        if (v < ARCADE_FRAME_OFF || v >= ARCADE_FRAME_MODE_COUNT) return 0;
++        s->frame_mode = v;
++#else
++        s->frame_mode = v != 0;
++#endif
++    }
++#ifdef ARCADE_STAGE_EFFECTS
++    else if (is_key(it, "cyc.arcade.game_outlines")) {
++        if (v != 0 && v != 1) return 0;
++        s->game_outlines = v;
++    }
++    else if (is_key(it, "cyc.arcade.game_shadows")) {
++        if (v != 0 && v != 1) return 0;
++        s->game_shadows = v;
++    }
++    else if (is_key(it, "cyc.arcade.shadow_intensity")) {
++        if (v < 0 || v > 100) return 0;
++        s->shadow_intensity = v;
++    }
++    else if (is_key(it, "cyc.arcade.game_background_rgb")) {
++        if (v < 0 || v > 0xffffff) return 0;
++        s->game_background_rgb = (uint32_t)v;
++    }
++#endif
++    else if (is_key(it, "cyc.arcade.frame_rgb")) {
++        if (v < 0 || v > 0xffffff) return 0;
++        s->frame_rgb = (uint32_t)v;
++    }
++#endif
++    else if (is_key(it, "cyc.arcade.show_fps")) s->show_fps = v != 0;
++    else if (is_key(it, "cyc.arcade.vsync")) s->vsync = v != 0;
++    else if (is_key(it, "cyc.arcade.target_fps")) {
++        bool supported = false;
++        for (size_t i = 0; i < sizeof(ARCADE_FPS_VALUES) / sizeof(ARCADE_FPS_VALUES[0]); ++i)
++            if (v == ARCADE_FPS_VALUES[i]) supported = true;
++        if (!supported) return 0;
++        s->fps_target = v;
++    }
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_AUDIO)) s->audio_enabled = v != 0;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VOLUME)) s->volume = v < 0 ? 0 : v > 100 ? 100 : v;
++    else if (is_key(it, "cyc.arcade.music_enabled")) s->music_enabled = v != 0;
++    else if (is_key(it, "cyc.arcade.music_volume")) s->music_volume = v < 0 ? 0 : v > 100 ? 100 : v;
+     else if (is_key(it, "cyc.zapper.mouse")) s->zapper_mouse = v != 0;
+     else if (is_key(it, "cyc.zapper.crosshair")) s->zapper_crosshair = v != 0;
+     else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) {
+@@ -364,6 +620,10 @@ static int run_action(void *ctx, const RecompRuntimeUiItem *it)
+     const CycHostExtras *x = s_host.extras;
+     long f = s_host.frames_done();
+     if (is_key(it, RECOMP_RUNTIME_UI_KEY_RESUME)) { recomp_runtime_ui_close(s_ui); return 1; }
++#ifdef ARCADE_NATIVE_MENU
++    if (is_key(it, "cyc.arcade.back"))
++        return recomp_runtime_ui_handle_input(s_ui, RECOMP_RUNTIME_UI_INPUT_BACK, 1, 0);
++#endif
+     if (is_key(it, "cyc.disk.eject")) {
+         CycDiskToast t;
+         cyc_disk_action_toast(cyc_host_disk_action(), s_host.now_ms(), &t);
+@@ -394,6 +654,14 @@ static int run_action(void *ctx, const RecompRuntimeUiItem *it)
+         if (ok) recomp_runtime_ui_close(s_ui);
+         return ok;
+     }
++if (is_key(it, "cyc.return_to_launcher")) {
++    extern bool cyc_sdl_return_to_launcher;
++
++    cyc_sdl_return_to_launcher = true;
++    s_host.quit();
++    return 1;
++}
++#ifndef __ANDROID__
+     if (is_key(it, "cyc.quit")) {
+         uint64_t now = s_host.now_ms();
+         if (s_quit_armed && now - s_quit_armed < 3000) { s_host.quit(); return 1; }
+@@ -402,11 +670,18 @@ static int run_action(void *ctx, const RecompRuntimeUiItem *it)
+ #ifdef NESRECOMP_NET
+             nes_netplay_active()?"Press again to leave the match":
+ #endif
+-            "Press again to quit");
++            "Pulsa de nuevo para cerrar el juego");
+         return 0;
+     }
+-    if (game_row(it) && x && x->menu_callbacks && x->menu_callbacks->run_action)
+-        return x->menu_callbacks->run_action(x->menu_callbacks->context, it);
++#endif
++    if (game_row(it) && x && x->menu_callbacks && x->menu_callbacks->run_action) {
++        int ok = x->menu_callbacks->run_action(x->menu_callbacks->context, it);
++        if (!strncmp(it->key, "arcade.color.", 13)) {
++            if (ok && s_host.save) s_host.save();
++            if (!ok) recomp_runtime_ui_set_status(s_ui, "Preset vacio: guarda colores en esta ranura primero.");
++        }
++        return ok;
++    }
+     return 0;
+ }
+ 
+@@ -427,12 +702,69 @@ static int is_enabled(void *ctx, const RecompRuntimeUiItem *it)
+         return !nes_fds_hle_plan_denied(p, ax) || *nes_fds_hle_ask_axis(&s_host.settings->fds_hle, ax) > 0;
+     }
+     if (is_key(it, RECOMP_RUNTIME_UI_KEY_WINDOW_SCALE)) return s_host.settings->fullscreen == 0;
++#ifdef __ANDROID__
++    if (is_key(it, RECOMP_RUNTIME_UI_KEY_FULLSCREEN)) return 0;
++#endif
++    if (is_key(it, "cyc.arcade.vsync")) return s_host.settings->fps_target == 60;
++#ifdef ARCADE_STAGE_EFFECTS
++    if (is_key(it, "cyc.arcade.shadow_intensity"))
++        return s_host.settings->game_shadows != 0;
++    if (is_key(it, "cyc.arcade.game_background_rgb"))
++        return s_host.settings->game_outlines || s_host.settings->game_shadows;
++#endif
++#ifdef ARCADE_NATIVE_MENU
++    if (is_key(it, ARCADE_FILTER_INTENSITY_KEY))
++        return arcade_filter_intensity_name(s_host.settings->visual_filter) != NULL;
++#endif
+     if (mod_row(it)) return mod_enabled(mod_row(it));
+     if (game_row(it) && x && x->menu_callbacks && x->menu_callbacks->is_enabled)
+         return x->menu_callbacks->is_enabled(x->menu_callbacks->context, it);
+     return 1;
+ }
+ 
++static int get_text(void *ctx, const RecompRuntimeUiItem *it, char *buf, size_t n)
++{
++    (void)ctx;
++#ifdef ARCADE_NATIVE_MENU
++    if (is_key(it, ARCADE_FILTER_INTENSITY_KEY)) {
++        const char *label = arcade_filter_intensity_name(s_host.settings->visual_filter);
++        if (!label) return 0;
++        snprintf(buf, n, "%s", label);
++        return 1;
++    }
++#endif
++    const CycHostExtras *x = s_host.extras;
++    return game_row(it) && x && x->menu_callbacks && x->menu_callbacks->get_text &&
++        x->menu_callbacks->get_text(x->menu_callbacks->context, it, buf, n);
++}
++static int set_text(void *ctx, const RecompRuntimeUiItem *it, const char *value)
++{
++    (void)ctx;
++    const CycHostExtras *x = s_host.extras;
++    return game_row(it) && x && x->menu_callbacks && x->menu_callbacks->set_text &&
++        x->menu_callbacks->set_text(x->menu_callbacks->context, it, value);
++}
++static int get_color_preview(void *ctx, const RecompRuntimeUiItem *it, RecompRuntimeUiColorPreview *out)
++{
++    (void)ctx;
++    const CycHostExtras *x = s_host.extras;
++    return game_row(it) && x && x->menu_callbacks && x->menu_callbacks->get_color_preview &&
++        x->menu_callbacks->get_color_preview(x->menu_callbacks->context, it, out);
++}
++static int get_palette(void *ctx, const RecompRuntimeUiItem *it, uint32_t rgb[3])
++{
++    (void)ctx;
++    const CycHostExtras *x=s_host.extras;
++    return game_row(it) && x && x->menu_callbacks && x->menu_callbacks->get_palette &&
++        x->menu_callbacks->get_palette(x->menu_callbacks->context,it,rgb);
++}
++static int set_palette(void *ctx, const RecompRuntimeUiItem *it, const uint32_t rgb[3])
++{
++    (void)ctx;
++    const CycHostExtras *x=s_host.extras;
++    return game_row(it) && x && x->menu_callbacks && x->menu_callbacks->set_palette &&
++        x->menu_callbacks->set_palette(x->menu_callbacks->context,it,rgb);
++}
+ static void save(void *ctx)
+ {
+     (void)ctx;
+@@ -442,7 +774,9 @@ static void save(void *ctx)
+ static void visibility(void *ctx, int open)
+ {
+     (void)ctx;
++#ifndef __ANDROID__
+     s_quit_armed = 0;
++#endif
+     if (open) refresh();
+ }
+ 
+@@ -479,16 +813,30 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+     }
+     for (int i = 0; i < CYC_SC_COUNT; ++i) {
+         if (i == CYC_SC_DISK && !host->fds) continue;
++/* Modo arcade: ocultar funciones desactivadas. */
++if (i == CYC_SC_SAVE_STATE ||
++    i == CYC_SC_LOAD_STATE ||
++    i == CYC_SC_FAST_FORWARD)
++    continue;
+         snprintf(s_shortcut_key[i], sizeof(s_shortcut_key[i]), "cyc.shortcut.%d", i);
+-        add(s_shortcut_key[i], "Controls", s_shortcut_label[i], "Change bindings in the launcher's Controls page.",
+-            RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
++        /* Atajos visibles solo en la configuracion del launcher. */
+     }
+     if (x && x->menu_items)
+         /* Game-defined additions follow the host's controls. */
+         for (size_t i = 0; i < x->menu_item_count; ++i)
+             if (s_item_count < sizeof(s_items) / sizeof(s_items[0])) s_items[s_item_count++] = x->menu_items[i];
+     add_mod_rows();
++    add("cyc.arcade.show_fps", "Gráficos", "Mostrar FPS", "Muestra los FPS de NES y pantalla.", RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
++    const size_t fps_count = sizeof(ARCADE_FPS_VALUES) / sizeof(ARCADE_FPS_VALUES[0]);
++    add("cyc.arcade.target_fps", "Gráficos", "Límite de FPS", "La NES mantiene su velocidad original.",
++        RECOMP_RUNTIME_UI_CHOICE, ARCADE_FPS_VALUES[0], ARCADE_FPS_VALUES[fps_count - 1],
++        ARCADE_FPS_VALUES[1] - ARCADE_FPS_VALUES[0],
++        ARCADE_FPS_CHOICES, fps_count, ARCADE_FPS_VALUES);
++    /* ARCADE_OPTIONS_V070 */
++    add("cyc.arcade.vsync", "Gráficos", "VSync", "Solo se aplica con el limite de 60 FPS.", RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
+     CycZapperState gun;
++    add("cyc.arcade.music_enabled", "Audio", "M\xC3\xBAsica de fondo", "Repite assets/music/stage1.m4a.", RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
++    add("cyc.arcade.music_volume", "Audio", "Volumen de m\xC3\xBAsica", "Volumen propio de la pista externa.", RECOMP_RUNTIME_UI_INT, 0, 100, 5, NULL, 0, NULL);
+     cyc_zapper_state(&gun);
+     if (gun.port) {
+         add("cyc.zapper.mouse", "Zapper", "Mouse aiming", "Aim with the mouse and fire with the left button.",
+@@ -496,13 +844,26 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+         add("cyc.zapper.crosshair", "Zapper", "Crosshair", "Show the aiming marker.",
+             RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
+     }
+-    add("cyc.quit", "System", "Quit", "Close the game (the disk save is written first).", RECOMP_RUNTIME_UI_ACTION,
++#ifdef ARCADE_NATIVE_MENU
++    arcade_pause_options(x);
++    const char *system_section = "Pausa";
++#else
++    const char *system_section = "Sistema";
++#endif
++    add("cyc.return_to_launcher", system_section,
++    "Volver al menú principal",
++    "Termina la partida y regresa al menu principal.",
++    RECOMP_RUNTIME_UI_ACTION,
++    0, 0, 0, NULL, 0, NULL);
++#ifndef __ANDROID__
++    add("cyc.quit", system_section, "Cerrar juego", "Cierra el juego.", RECOMP_RUNTIME_UI_ACTION,
+         0, 0, 0, NULL, 0, NULL);
++#endif
+     refresh();
+ 
+     RecompRuntimeUiStandardConfig std;
+     memset(&std, 0, sizeof(std));
+-    std.menu.title = host->title;
++    std.menu.title = "MARIO BROS. 1983 - PAUSA";
+     std.menu.subtitle = host->fds ? "FAMICOM DISK SYSTEM" : "NES";
+     std.menu.theme = "nes";
+     std.menu.accept_label = "Enter / A";
+@@ -513,16 +874,25 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+     std.menu.callbacks.is_enabled = is_enabled;
+     std.menu.callbacks.save = save;
+     std.menu.callbacks.visibility_changed = visibility;
++    std.menu.callbacks.get_text = get_text;
++    std.menu.callbacks.set_text = set_text;
++    std.menu.callbacks.get_color_preview = get_color_preview;
++    std.menu.callbacks.get_palette = get_palette;
++    std.menu.callbacks.set_palette = set_palette;
++#ifdef ARCADE_NATIVE_MENU
++    std.menu.presentation_flags |= RECOMP_RUNTIME_UI_PRESENTATION_CONSOLE_INPUT;
++    std.menu.navigation_flags |= RECOMP_RUNTIME_UI_NAVIGATION_SKIP_DISABLED;
++#else
+     std.features = RECOMP_RUNTIME_UI_STANDARD_FULLSCREEN | RECOMP_RUNTIME_UI_STANDARD_WINDOW_SCALE |
+                    RECOMP_RUNTIME_UI_STANDARD_INTEGER_SCALE | RECOMP_RUNTIME_UI_STANDARD_LINEAR_FILTER |
+                    RECOMP_RUNTIME_UI_STANDARD_AUDIO | RECOMP_RUNTIME_UI_STANDARD_VOLUME |
+                    RECOMP_RUNTIME_UI_STANDARD_RESUME;
+-    if (host->save_state && host->load_state)
+-        std.features |= RECOMP_RUNTIME_UI_STANDARD_SAVE_STATE | RECOMP_RUNTIME_UI_STANDARD_LOAD_STATE;
++    /* Modo arcade: no mostrar Save State ni Load State en el menu. */
+     if (x && x->view_modes && x->set_view_mode) {
+         std.features |= RECOMP_RUNTIME_UI_STANDARD_VIEW_MODE;
+         std.view_modes = x->view_modes;
+     }
++#endif
+     std.extra_items = s_items;
+     std.extra_item_count = s_item_count;
+     s_ui = recomp_runtime_ui_create_standard(&std);
+@@ -541,12 +911,17 @@ void cyc_ui_menu_refresh(void)
+ }
+ 
+ bool cyc_ui_menu_open(void) { return s_ui && recomp_runtime_ui_is_open(s_ui); }
++bool cyc_ui_text_input_active(void) { return s_ui && recomp_runtime_ui_wants_text_input(s_ui); }
+ 
+ void cyc_ui_toggle_menu(void)
+ {
+     if (!s_ui) return;
+     if (recomp_runtime_ui_is_open(s_ui)) recomp_runtime_ui_close(s_ui);
++#ifdef ARCADE_NATIVE_MENU
++    else recomp_runtime_ui_open_section(s_ui, "Pausa");
++#else
+     else recomp_runtime_ui_open(s_ui);
++#endif
+ }
+ 
+ void cyc_ui_nav(int input, bool repeat)
+diff --git a/runner/cyc/cyc_ui_pointer.h b/runner/cyc/cyc_ui_pointer.h
+new file mode 100644
+index 0000000..55e784f
+--- /dev/null
++++ b/runner/cyc/cyc_ui_pointer.h
+@@ -0,0 +1,30 @@
++#ifndef CYC_UI_POINTER_H
++#define CYC_UI_POINTER_H
++
++#include <SDL.h>
++
++/* SDL's logical renderer scales queued mouse positions into console pixels.
++ * ImGui draws in window coordinates and its idle-mouse fallback uses those
++ * coordinates too. Undo the renderer transform on a copy for the overlay;
++ * the original event still belongs to the console host. */
++static inline SDL_Event cyc_ui_pointer_window_event(SDL_Renderer *renderer,
++                                                    const SDL_Event *source)
++{
++    SDL_Event event = *source;
++    int logical_width = 0, logical_height = 0;
++    if (!renderer) return event;
++    SDL_RenderGetLogicalSize(renderer, &logical_width, &logical_height);
++    if (logical_width <= 0 || logical_height <= 0) return event;
++    const Uint32 window_id = SDL_GetWindowID(SDL_RenderGetWindow(renderer));
++    if (event.type == SDL_MOUSEMOTION && event.motion.windowID == window_id) {
++        SDL_RenderLogicalToWindow(renderer, (float)event.motion.x, (float)event.motion.y,
++                                  &event.motion.x, &event.motion.y);
++    } else if ((event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) &&
++               event.button.windowID == window_id) {
++        SDL_RenderLogicalToWindow(renderer, (float)event.button.x, (float)event.button.y,
++                                  &event.button.x, &event.button.y);
++    }
++    return event;
++}
++
++#endif
+diff --git a/runner/cyc/cyc_ui_text_input.h b/runner/cyc/cyc_ui_text_input.h
+new file mode 100644
+index 0000000..770039c
+--- /dev/null
++++ b/runner/cyc/cyc_ui_text_input.h
+@@ -0,0 +1,34 @@
++/* Arbitration between the runtime text editor and the host's input paths.
++ * ImGui always receives events first; navigation/dev keys and shortcut polling
++ * must not act on the same input while a field is being edited. */
++#pragma once
++#include <SDL.h>
++#include "cyc_input.h"
++
++static inline bool cyc_ui_text_owns_event(bool editing, const SDL_Event *event)
++{
++    if (!editing) return false;
++    switch (event->type) {
++    case SDL_KEYDOWN: case SDL_KEYUP:
++    case SDL_TEXTINPUT: case SDL_TEXTEDITING:
++    case SDL_CONTROLLERBUTTONDOWN: case SDL_CONTROLLERBUTTONUP:
++    case SDL_CONTROLLERAXISMOTION:
++        return true;
++    default:
++        return false; /* quit, resize and hotplug still belong to the host */
++    }
++}
++
++static inline void cyc_ui_text_filter_shortcuts(bool editing, bool *wait_release, CycInputState *state)
++{
++    if (!editing && !*wait_release) return;
++    bool held = false;
++    for (int i = 0; i < CYC_SC_COUNT; ++i) {
++        held = held || state->shortcut[i];
++        state->shortcut[i] = false;
++    }
++    /* A key may remain down after Enter/Esc commits/cancels in ImGui. Re-arm
++     * only after every shortcut is released, otherwise that press fires next
++     * frame and can close the menu or toggle fullscreen. */
++    *wait_release = editing || held;
++}
+diff --git a/runner/cyc/hw_ppu.c b/runner/cyc/hw_ppu.c
+index 4de4b07..86eb303 100644
+--- a/runner/cyc/hw_ppu.c
++++ b/runner/cyc/hw_ppu.c
+@@ -340,6 +340,11 @@ static void corrupt_oam(void)
+     if (ppu.oamc_index == 0x20) ppu.oamc_index = 0;
+     memcpy(&ppu.oam[ppu.oamc_index * 8], &ppu.oam[0], 8);
+     ppu.oam2[ppu.oamc_index] = ppu.oam2[0];
++    if (cyc_sprite_enabled) {
++        cyc_sprite_capture.oam_owner[ppu.oamc_index*2]=0;
++        cyc_sprite_capture.oam_owner[ppu.oamc_index*2+1]=0;
++        memset(cyc_sprite_capture.secondary_owner,0,sizeof cyc_sprite_capture.secondary_owner);
++    }
+ }
+ 
+ static inline void oamc_record(bool with_index)
+@@ -365,7 +370,10 @@ static void eval_clear(bool prerender)
+     } else if (ppu.dot == 0) {
+         if (eval) oam2_increment();
+     } else if (eval) {
+-        if (!prerender) ppu.oam2[ppu.oam2_addr] = ppu.oam_buffer;
++        if (!prerender) {
++            ppu.oam2[ppu.oam2_addr] = ppu.oam_buffer;
++            if (cyc_sprite_enabled) cyc_sprite_capture.secondary_owner[ppu.oam2_addr]=0;
++        }
+         if (ppu.oamc_disabled) oamc_record(true);
+         oam2_increment();
+         if (ppu.oamc_disabled_now && ppu.dot == 64) oamc_record(false);
+@@ -399,7 +407,11 @@ static void eval_objects(bool prerender)
+     bool step = !ppu.eval_odd_corrupt && !prerender;
+     if (!ppu.eval_wrapped) {
+         uint8_t before = ppu.oam_addr;
+-        if (!ppu.oam2_full && !prerender) ppu.oam2[ppu.oam2_addr] = ppu.oam_buffer;
++        if (!ppu.oam2_full && !prerender) {
++            ppu.oam2[ppu.oam2_addr] = ppu.oam_buffer;
++            if (cyc_sprite_enabled) cyc_sprite_capture.secondary_owner[ppu.oam2_addr]=
++                cyc_sprite_capture.oam_owner[ppu.oam_addr/4u];
++        }
+         uint8_t oam2_value = ppu.oam2[ppu.oam2_addr];
+         if (ppu.eval_tick == 0) {
+             /* Y: in range of this scanline? */
+@@ -489,20 +501,28 @@ static void eval_load(void)
+     if (eval) {
+         switch ((ppu.dot - 1) & 7) {
+         case 0: /* Y */
++            if (cyc_sprite_enabled) cyc_sprite_capture.unit_owner[slot]=
++                cyc_sprite_capture.secondary_owner[ppu.oam2_addr];
+             ppu.vbus = (uint16_t)(0x2000 | (ppu.v & 0x0FFF));
+             oam2_increment();
+             break;
+         case 1: /* tile */
++            if (cyc_sprite_enabled && cyc_sprite_capture.unit_owner[slot]!=cyc_sprite_capture.secondary_owner[ppu.oam2_addr])
++                cyc_sprite_capture.unit_owner[slot]=0;
+             ppu.sprite_row = (uint16_t)((ppu.scanline & 0xFF) - ppu.oam_buffer);
+             bg_fetch();
+             oam2_increment();
+             break;
+         case 2: /* attributes */
++            if (cyc_sprite_enabled && cyc_sprite_capture.unit_owner[slot]!=cyc_sprite_capture.secondary_owner[ppu.oam2_addr])
++                cyc_sprite_capture.unit_owner[slot]=0;
+             ppu.load_tile = ppu.oam_buffer;
+             ppu.vbus = (uint16_t)(0x2000 | (ppu.v & 0x0FFF));
+             oam2_increment();
+             break;
+         case 3: /* X */
++            if (cyc_sprite_enabled && cyc_sprite_capture.unit_owner[slot]!=cyc_sprite_capture.secondary_owner[ppu.oam2_addr])
++                cyc_sprite_capture.unit_owner[slot]=0;
+             ppu.spr_attr[slot] = ppu.oam_buffer;
+             ppu.load_attr = ppu.oam_buffer;
+             bg_fetch();
+@@ -731,6 +751,7 @@ static void corrupt_palettes(uint8_t color)
+ static void compute_pixel(void)
+ {
+     uint8_t color = 0, pal = 0;
++    unsigned pixel_owner=0, pattern_color=0;
+ #ifdef NESRECOMP_CYCLE_HDPACK
+     unsigned hd_bg_color=0,hd_bg_palette=0,hd_sprite_color=0;int hd_sprite=-1;
+ #endif
+@@ -771,6 +792,7 @@ static void compute_pixel(void)
+             ppu.can_s0hit = 0;
+         }
+         if (sc && (color == 0 || !(ppu.spr_attr[i] & 0x20))) {
++            if (cyc_sprite_enabled) {pixel_owner=cyc_sprite_capture.unit_owner[i];pattern_color=sc;}
+ #ifdef NESRECOMP_CYCLE_HDPACK
+             hd_sprite=i;hd_sprite_color=sc;
+ #endif
+@@ -793,6 +815,8 @@ static void compute_pixel(void)
+         corrupt_palettes(color);
+     }
+     ppu.color[0] = ppu.palette[addr] & 0x3F;
++    if (cyc_sprite_enabled) cyc_sprite_capture_pixel(&cyc_sprite_capture,
++        rendering()&&ppu.scanline<240?pixel_owner:0,pattern_color);
+     if(cyc_background_enabled)cyc_background_pipe[0]=ppu.palette[
+         rendering()&&ppu.scanline<240?background_addr:addr]&0x3f;
+ #ifdef NESRECOMP_CYCLE_HDPACK
+@@ -824,6 +848,7 @@ static void output_pixel(void)
+         unsigned emphasis = ppu.emphasis;
+         if (hw_pal()) emphasis = (emphasis & 4) | ((emphasis & 1) << 1) | ((emphasis & 2) >> 1);
+         hw_frame_index[sl * 256 + dot - 4] = (uint16_t)(c | emphasis << 6);
++        if (cyc_sprite_enabled) cyc_sprite_capture_output(&cyc_sprite_capture,(unsigned)(sl*256+dot-4));
+         if(cyc_background_enabled)cyc_render_background_output((unsigned)(sl*256+dot-4),emphasis,ppu.greyscale!=0);
+ #ifdef NESRECOMP_CYCLE_HDPACK
+         cyc_hdpack_output(dot-4,sl);
+@@ -1030,6 +1055,7 @@ static void blank_dot(void)
+     cyc_hdpack_clock();
+ #endif
+     if(cyc_background_enabled){cyc_background_pipe[3]=cyc_background_pipe[2];cyc_background_pipe[2]=cyc_background_pipe[1];cyc_background_pipe[1]=cyc_background_pipe[0];}
++    if (cyc_sprite_enabled) cyc_sprite_capture_shift(&cyc_sprite_capture);
+     ppu.color[3] = ppu.color[2];
+     ppu.color[2] = ppu.color[1];
+     ppu.color[1] = ppu.color[0];
+@@ -1044,6 +1070,7 @@ static void blank_dot(void)
+                     if ((addr & 3) == 0) addr &= 0x0F;
+                 }
+                 ppu.color[0] = ppu.palette[addr] & 0x3F;
++                if(cyc_sprite_enabled)cyc_sprite_capture_pixel(&cyc_sprite_capture,0,0);
+                 if(cyc_background_enabled)cyc_background_pipe[0]=ppu.color[0];
+ #ifdef NESRECOMP_CYCLE_HDPACK
+                 cyc_hdpack_blank(ppu.color[0]);
+@@ -1179,6 +1206,7 @@ static void general_dot(void)
+     cyc_hdpack_clock();
+ #endif
+     if(cyc_background_enabled){cyc_background_pipe[3]=cyc_background_pipe[2];cyc_background_pipe[2]=cyc_background_pipe[1];cyc_background_pipe[1]=cyc_background_pipe[0];}
++    if (cyc_sprite_enabled) cyc_sprite_capture_shift(&cyc_sprite_capture);
+     ppu.color[3] = ppu.color[2];
+     ppu.color[2] = ppu.color[1];
+     ppu.color[1] = ppu.color[0];
+@@ -1267,6 +1295,7 @@ static void render_span_dot(void)
+         cyc_background_pipe[2] = cyc_background_pipe[1];
+         cyc_background_pipe[1] = cyc_background_pipe[0];
+     }
++    if (cyc_sprite_enabled) cyc_sprite_capture_shift(&cyc_sprite_capture);
+     ppu.color[3] = ppu.color[2];
+     ppu.color[2] = ppu.color[1];
+     ppu.color[1] = ppu.color[0];
+@@ -1457,7 +1486,9 @@ static void write_register(uint16_t addr, uint8_t value)
+     case 4:
+         if (!pal_oam_refresh() && (!rendering() || (ppu.scanline >= 240 && ppu.scanline < hw_prerender_line()))) {
+             if ((ppu.oam_addr & 3) == 2) value &= 0xE3;
+-            ppu.oam[ppu.oam_addr++] = value;
++            ppu.oam[ppu.oam_addr] = value;
++            if (cyc_sprite_enabled) cyc_render_sprite_oam_write(ppu.oam_addr);
++            ppu.oam_addr++;
+         } else {
+             /* A write during rendering only bumps the address. */
+             ppu.oam_addr = (uint8_t)((ppu.oam_addr + 4) & 0xFC);
+@@ -1521,12 +1552,14 @@ void ppu_write(uint16_t addr, uint8_t value)
+ 
+ void ppu_state_reloaded(void)
+ {
++    cyc_render_sprite_reset();
+     sm_rest = false;
+     dot_kind = DOT_UNKNOWN;
+ }
+ 
+ void ppu_power_on(void)
+ {
++    cyc_render_sprite_reset();
+     memset(&ppu, 0, sizeof(ppu));
+     sm_rest = false;
+     dot_kind = DOT_UNKNOWN;
+diff --git a/runner/cyc/ppu_hle_kernel.h b/runner/cyc/ppu_hle_kernel.h
+index b728fa4..6ac982d 100644
+--- a/runner/cyc/ppu_hle_kernel.h
++++ b/runner/cyc/ppu_hle_kernel.h
+@@ -3,7 +3,11 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#else
+ #include <emmintrin.h>
++#endif
+ #ifdef _MSC_VER
+ #include <intrin.h>
+ #endif
+@@ -75,6 +79,36 @@ static inline uint16_t ppu_hle_plane(uint32_t packed, unsigned plane)
+ 
+ /* The eight sprite output units form one native batch. Counters and planes
+  * remain the interface consumed by HD-pack hooks and diagnostics. */
++#if defined(__aarch64__)
++static inline unsigned ppu_hle_neon_sign_mask(uint8x8_t bytes)
++{
++    const uint8x8_t weights = {1, 2, 4, 8, 16, 32, 64, 128};
++    const int8x8_t signs = vshr_n_s8(vreinterpret_s8_u8(bytes), 7);
++    return vaddv_u8(vand_u8(vreinterpret_u8_s8(signs), weights));
++}
++
++static inline unsigned ppu_hle_sprite_mask(const uint8_t x[8],
++                                           const uint8_t lo[8],
++                                           const uint8_t hi[8], bool skipped)
++{
++    const uint8x8_t pixels = vorr_u8(vld1_u8(lo), vld1_u8(hi));
++    const uint8x8_t ready = skipped ? vdup_n_u8(255) : vceqz_u8(vld1_u8(x));
++    return ppu_hle_neon_sign_mask(vand_u8(pixels, ready));
++}
++
++static inline unsigned ppu_hle_sprite_shift(uint8_t x[8], uint8_t lo[8],
++                                            uint8_t hi[8], bool render, bool skipped)
++{
++    const uint8x8_t counters = vld1_u8(x);
++    const uint8x8_t ready = skipped ? vdup_n_u8(255) : vceqz_u8(counters);
++    if (!skipped) vst1_u8(x, vqsub_u8(counters, vdup_n_u8(1)));
++    if (!render) return 0;
++    const uint8x8_t low = vld1_u8(lo), high = vld1_u8(hi);
++    vst1_u8(lo, vbsl_u8(ready, vshl_n_u8(low, 1), low));
++    vst1_u8(hi, vbsl_u8(ready, vshl_n_u8(high, 1), high));
++    return ppu_hle_neon_sign_mask(ready);
++}
++#else
+ static inline unsigned ppu_hle_sprite_mask(const uint8_t x[8],
+                                            const uint8_t lo[8],
+                                            const uint8_t hi[8], bool skipped)
+@@ -101,5 +135,6 @@ static inline unsigned ppu_hle_sprite_shift(uint8_t x[8], uint8_t lo[8],
+     _mm_storel_epi64((__m128i *)hi, vh);
+     return (unsigned)_mm_movemask_epi8(ready) & 255u;
+ }
++#endif
+ 
+ #endif
+diff --git a/runner/cyc/ppu_implementation.h b/runner/cyc/ppu_implementation.h
+index 4c50d08..61916a1 100644
+--- a/runner/cyc/ppu_implementation.h
++++ b/runner/cyc/ppu_implementation.h
+@@ -8,7 +8,7 @@
+ #if NESRECOMP_PPU_HLE != 0 && NESRECOMP_PPU_HLE != 1
+ #error "NESRECOMP_PPU_HLE must be 0 (LLE) or 1 (HLE)"
+ #endif
+-#if NESRECOMP_PPU_HLE && !defined(__SSE2__) && !defined(_M_X64) && (!defined(_M_IX86_FP) || _M_IX86_FP < 2)
+-#error "The packed PPU HLE experiment requires an SSE2 build; select LLE on other hosts"
++#if NESRECOMP_PPU_HLE && !defined(__aarch64__) && !defined(__SSE2__) && !defined(_M_X64) && (!defined(_M_IX86_FP) || _M_IX86_FP < 2)
++#error "The packed PPU requires AArch64 NEON or SSE2; select LLE on other hosts"
+ #endif
+ #endif
+diff --git a/runner/cyc/cyc_arcade_aspect.h b/runner/cyc/cyc_arcade_aspect.h
+new file mode 100644
+index 0000000..3b3ef0c
+--- /dev/null
++++ b/runner/cyc/cyc_arcade_aspect.h
+@@ -0,0 +1,32 @@
++#ifndef CYC_ARCADE_ASPECT_H
++#define CYC_ARCADE_ASPECT_H
++
++#define ARCADE_ASPECT_KEY "cyc.arcade.display_aspect"
++
++enum {
++    ARCADE_ASPECT_NATIVE,
++    ARCADE_ASPECT_SQUARE,
++    ARCADE_ASPECT_STANDARD,
++    ARCADE_ASPECT_WIDE,
++    ARCADE_ASPECT_COUNT
++};
++
++static const char *const arcade_aspect_names[ARCADE_ASPECT_COUNT] = {
++    "NATIVA", "1:1", "4:3", "16:9"
++};
++
++typedef struct { int w, h; } ArcadeAspect;
++
++static inline int arcade_aspect_valid(int index)
++{
++    return index >= 0 && index < ARCADE_ASPECT_COUNT;
++}
++
++static inline ArcadeAspect arcade_display_aspect(int index, int source_w, int source_h)
++{
++    const ArcadeAspect native = {source_w, source_h};
++    static const ArcadeAspect ratios[ARCADE_ASPECT_COUNT] = {{0, 0}, {1, 1}, {4, 3}, {16, 9}};
++    return index > ARCADE_ASPECT_NATIVE && arcade_aspect_valid(index) ? ratios[index] : native;
++}
++
++#endif
+diff --git a/runner/cyc/cyc_arcade_filter.h b/runner/cyc/cyc_arcade_filter.h
+new file mode 100644
+index 0000000..b7715cf
+--- /dev/null
++++ b/runner/cyc/cyc_arcade_filter.h
+@@ -0,0 +1,78 @@
++#ifndef CYC_ARCADE_FILTER_H
++#define CYC_ARCADE_FILTER_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++/* The first two values are already stored in v1.0.3/v1.0.4 config.ini files. */
++enum {
++    ARCADE_FILTER_NONE,
++    ARCADE_FILTER_GRID,
++    ARCADE_FILTER_SCANLINES,
++    ARCADE_FILTER_CRT,
++    ARCADE_FILTER_SHARP,
++    ARCADE_FILTER_COUNT
++};
++
++#define ARCADE_FILTER_INTENSITY_KEY "cyc.arcade.filter_intensity"
++
++static const char *const arcade_filter_names[ARCADE_FILTER_COUNT] = {
++    "NINGUNO", "GRID", "SCANLINES", "CRT", "NÍTIDO"
++};
++
++static inline int arcade_filter_valid(int filter)
++{
++    return filter >= ARCADE_FILTER_NONE && filter < ARCADE_FILTER_COUNT;
++}
++
++static inline const char *arcade_filter_intensity_name(int filter)
++{
++    switch (filter) {
++    case ARCADE_FILTER_GRID: return "INTENSIDAD DE GRID";
++    case ARCADE_FILTER_SCANLINES: return "INTENSIDAD LÍNEAS";
++    case ARCADE_FILTER_CRT: return "INTENSIDAD CRT";
++    default: return NULL;
++    }
++}
++
++static inline int *arcade_filter_intensity(int filter, int *grid, int *scanlines, int *crt)
++{
++    switch (filter) {
++    case ARCADE_FILTER_GRID: return grid;
++    case ARCADE_FILTER_SCANLINES: return scanlines;
++    case ARCADE_FILTER_CRT: return crt;
++    default: return NULL;
++    }
++}
++
++static inline int arcade_scanline_width(int row_height)
++{
++    return row_height < 6 ? 1 : row_height / 3;
++}
++
++static inline int arcade_crt_mask_gain(int intensity)
++{
++    return 255 - intensity;
++}
++
++static inline int arcade_sharp_fractional(int width, int height, int source_width, int source_height)
++{
++    return width > 0 && height > 0 &&
++           (width % source_width != 0 || height % source_height != 0);
++}
++
++/* Point-expand once, then let the backend interpolate the fractional stretch. */
++static inline void arcade_expand_2x(uint32_t *dest, size_t pitch,
++                                   const uint32_t *source, int width, int height)
++{
++    for (int y = 0; y < height; ++y) {
++        uint32_t *upper = dest + (size_t)y * 2 * pitch;
++        const uint32_t *row = source + (size_t)y * width;
++        for (int x = 0; x < width; ++x)
++            upper[2 * x] = upper[2 * x + 1] = row[x];
++        memcpy(upper + pitch, upper, (size_t)width * 2 * sizeof(*upper));
++    }
++}
++
++#endif
+diff --git a/runner/cyc/cyc_arcade_filter_mask.h b/runner/cyc/cyc_arcade_filter_mask.h
+new file mode 100644
+index 0000000..54e7021
+--- /dev/null
++++ b/runner/cyc/cyc_arcade_filter_mask.h
+@@ -0,0 +1,61 @@
++#ifndef CYC_ARCADE_FILTER_MASK_H
++#define CYC_ARCADE_FILTER_MASK_H
++
++#include "arcade_grid.h"
++#include "cyc_arcade_filter.h"
++
++/* An opaque white texel leaves the picture unchanged in SDL_BLENDMODE_MOD. */
++static inline uint32_t arcade_mask_gray(int gain)
++{
++    return UINT32_C(0xff000000) | (uint32_t)gain * UINT32_C(0x010101);
++}
++
++static inline void arcade_filter_mask(uint32_t *pixels, size_t pitch, int width, int height,
++                                      int filter, int intensity)
++{
++    enum { W = 256, H = 240 };
++    const int alpha = arcade_grid_alpha(intensity);
++    const int grid_gain = 255 - alpha;
++    for (int y = 0; y < height; ++y)
++        for (int x = 0; x < width; ++x)
++            pixels[(size_t)y * pitch + x] = UINT32_C(0xffffffff);
++
++    if (filter == ARCADE_FILTER_GRID) {
++        for (int col = 1; col < W; ++col) {
++            const int x = arcade_grid_offset(width, col, W);
++            for (int y = 0; y < height; ++y) pixels[(size_t)y * pitch + x] = arcade_mask_gray(grid_gain);
++        }
++        const uint32_t crossing = arcade_mask_gray((grid_gain * grid_gain + 127) / 255);
++        for (int row = 1; row < H; ++row) {
++            uint32_t *line = pixels + (size_t)arcade_grid_offset(height, row, H) * pitch;
++            for (int x = 0; x < width; ++x)
++                line[x] = line[x] == UINT32_C(0xffffffff) ? arcade_mask_gray(grid_gain) : crossing;
++        }
++        return;
++    }
++
++    const int crt = filter == ARCADE_FILTER_CRT;
++    const uint32_t shade = arcade_mask_gray(255 - (crt ? alpha * 3 / 4 : alpha));
++    for (int row = 0; row < H; ++row) {
++        const int bottom = arcade_grid_offset(height, row + 1, H);
++        const int band = arcade_scanline_width(bottom - arcade_grid_offset(height, row, H));
++        for (int y = bottom - band; y < bottom; ++y)
++            for (int x = 0; x < width; ++x)
++                pixels[(size_t)y * pitch + x] = shade;
++    }
++    if (crt && width / 3 >= W) {
++        const int mask_gain = arcade_crt_mask_gain(intensity);
++        for (int y = 0; y < height; ++y) {
++            uint32_t *line = pixels + (size_t)y * pitch;
++            const int primary = (int)(line[0] & 0xff);
++            const int secondary = (primary * mask_gain + 127) / 255;
++            const uint32_t base = arcade_mask_gray(secondary);
++            const uint32_t difference = (uint32_t)(primary ^ secondary);
++            const uint32_t channels[] = {base ^ (difference << 16), base ^ (difference << 8), base ^ difference};
++            for (int x = 0; x < width; ++x)
++                line[x] = channels[x % 3];
++        }
++    }
++}
++
++#endif

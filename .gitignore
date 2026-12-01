@@ -1,0 +1,17 @@
+/deps/
+/build/
+/dist/
+/rom/
+*.nes
+config.ini
+rom.cfg
+*.sav
+*.state
+launcher-window.ini
+rom.cfg.tmp
+diagnostics/
+Music/
+kong-record.dat*
+*.apk
+*.idsig
+*.keystore
