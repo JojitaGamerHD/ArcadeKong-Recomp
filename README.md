@@ -39,3 +39,5 @@ El ajuste de audio reproduce **Overworld Theme** de Louswan, incluida bajo CC0 1
 ## Paquetes de prueba
 
 En Windows, ejecuta `tools/crear_zip.ps1` después de compilar Release. Extrae la carpeta completa y abre `ArcadeKongRecomp.exe`.
+
+En Android, instala el APK ARM64, abre **Cargar ROM** y selecciona tu copia de Donkey Kong para NES. Usa los controles físicos de la consola o un mando en el teléfono. **Relación de aspecto** permite elegir **Nativa**, **1:1**, **4:3** o **16:9**. **Límite de FPS** ofrece **60** y **120**. El SDK, el NDK, SDL2, Ninja, un JDK y Python se pasan a `tools/android/crear_apk.ps1`.
