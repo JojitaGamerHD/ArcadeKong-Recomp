@@ -14,6 +14,8 @@
 enum {
     WIDTH = 256, HEIGHT = 240, PIXELS = WIDTH * HEIGHT,
     MARIO_OWNER = 1, PAULINE_FIRST_SLOT = 58, PAULINE_OWNER = 17,
+    KONG_FALL_FIRST_SLOT = 20, KONG_FALL_SLOT_COUNT = 24, KONG_FALL_FIRST_TILE = 0x40,
+    KONG_OWNER = 18, STAGE_CLEAR_ADDRESS = 0x9a,
     SHADOW_X = ARCADE_SPRITE_SHADOW_X, SHADOW_Y = ARCADE_SPRITE_SHADOW_Y
 };
 static bool outlines, shadows, playfield;
@@ -120,6 +122,12 @@ static unsigned sprite_owner(unsigned slot, const uint8_t entry[4], void *contex
     if (kong_mario_sprite(slot, entry)) return MARIO_OWNER;
     // Pauline's six OAM entries cross the usual four-slot groups.
     if (slot >= PAULINE_FIRST_SLOT) return PAULINE_OWNER;
+    // The falling Kong is one 6-by-4 sprite, even though the OAM is
+    // arranged by columns and the stage counter has already advanced.
+    if (slot >= KONG_FALL_FIRST_SLOT && slot < KONG_FALL_FIRST_SLOT + KONG_FALL_SLOT_COUNT &&
+        entry[1] == KONG_FALL_FIRST_TILE + slot - KONG_FALL_FIRST_SLOT &&
+        (entry[2] & 0xe3) == 3 && cyc_cpu_ram()[STAGE_CLEAR_ADDRESS])
+        return KONG_OWNER;
     return 2 + slot / 4;
 }
 
