@@ -1,0 +1,104 @@
+--- a/runner/cyc/cyc_arcade_aspect.h
++++ b/runner/cyc/cyc_arcade_aspect.h
+@@ -8,11 +8,12 @@
+     ARCADE_ASPECT_SQUARE,
+     ARCADE_ASPECT_STANDARD,
+     ARCADE_ASPECT_WIDE,
++    ARCADE_ASPECT_STRETCH,
+     ARCADE_ASPECT_COUNT
+ };
+ 
+ static const char *const arcade_aspect_names[ARCADE_ASPECT_COUNT] = {
+-    "NATIVA", "1:1", "4:3", "16:9"
++    "NATIVA", "1:1", "4:3", "16:9", "ESTIRAR"
+ };
+ 
+ typedef struct { int w, h; } ArcadeAspect;
+@@ -22,8 +23,13 @@
+     return index >= 0 && index < ARCADE_ASPECT_COUNT;
+ }
+ 
+-static inline ArcadeAspect arcade_display_aspect(int index, int source_w, int source_h)
++static inline ArcadeAspect arcade_display_aspect(int index, int source_w, int source_h,
++                                                 int output_w, int output_h)
+ {
++    if (index == ARCADE_ASPECT_STRETCH) {
++        const ArcadeAspect stretch = {output_w, output_h};
++        return stretch;
++    }
+     const ArcadeAspect native = {source_w, source_h};
+     static const ArcadeAspect ratios[ARCADE_ASPECT_COUNT] = {{0, 0}, {1, 1}, {4, 3}, {16, 9}};
+     return index > ARCADE_ASPECT_NATIVE && arcade_aspect_valid(index) ? ratios[index] : native;
+--- a/runner/cyc/cyc_sdl.c
++++ b/runner/cyc/cyc_sdl.c
+@@ -527,11 +527,9 @@
+ #ifdef ARCADE_NATIVE_MENU
+ static ArcadeFrame picture_frame_layout(int w, int h)
+ {
+-#ifdef __ANDROID__
+-    const ArcadeAspect aspect = arcade_display_aspect(s_set.display_aspect, 256, 240);
++#ifdef ARCADE_STAGE_EFFECTS
++    const ArcadeAspect aspect = arcade_display_aspect(s_set.display_aspect, 256, 240, w, h);
+     return arcade_frame_layout_aspect_style(w, h, aspect.w, aspect.h, s_set.frame_mode);
+-#elif defined(ARCADE_STAGE_EFFECTS)
+-    return arcade_frame_layout_style(w, h, s_set.frame_mode);
+ #else
+     return arcade_frame_layout(w, h);
+ #endif
+@@ -557,16 +555,19 @@
+      * the player's integer-scaling preference for subsequent enlargement. */
+     SDL_bool integer = s_set.integer_scale && ow >= picture_w() && oh >= logical_h()
+                      ? SDL_TRUE : SDL_FALSE;
++#ifdef ARCADE_NATIVE_MENU
++    if (s_set.display_aspect == ARCADE_ASPECT_STRETCH) integer = SDL_FALSE;
++#endif
+     if (SDL_RenderGetIntegerScale(s_ren) != integer)
+         SDL_RenderSetIntegerScale(s_ren, integer);
+ #ifdef ARCADE_NATIVE_MENU
+-#ifdef __ANDROID__
+     if (arcade_menu_active() && s_set.display_aspect != ARCADE_ASPECT_NATIVE && ow > 0 && oh > 0) {
+         const int w = picture_w(), h = logical_h();
+-        const ArcadeAspect aspect = arcade_display_aspect(s_set.display_aspect, w, h);
+         const ArcadeRect drawable = {0, 0, ow, oh};
+         const ArcadeRect area = arcade_has_frame() ? picture_frame_layout(ow, oh).inner : drawable;
+-        const ArcadeRect picture = arcade_fit_aspect_picture(area, aspect.w, aspect.h, h, s_set.integer_scale);
++        const ArcadeAspect aspect = arcade_display_aspect(s_set.display_aspect, w, h, ow, oh);
++        const ArcadeRect picture = s_set.display_aspect == ARCADE_ASPECT_STRETCH ? area :
++            arcade_fit_aspect_picture(area, aspect.w, aspect.h, h, s_set.integer_scale);
+         if (picture.w > 0 && picture.h > 0) {
+             const SDL_Rect viewport = {picture.x, picture.y, picture.w, picture.h};
+             SDL_RenderSetScale(s_ren, 1.0f, 1.0f);
+@@ -575,7 +576,6 @@
+         }
+         return;
+     }
+-#endif
+     if (arcade_has_frame() && ow > 0 && oh > 0) {
+         const int w = picture_w(), h = logical_h();
+         const ArcadeRect picture = arcade_fit_picture(picture_frame_layout(ow, oh).inner,
+--- a/runner/cyc/cyc_settings.c
++++ b/runner/cyc/cyc_settings.c
+@@ -296,9 +296,7 @@
+     fprintf(f, "FrameMode = %d\nFrameColor = #%06X\n", s->frame_mode,
+             (unsigned)s->frame_rgb);
+     fprintf(f, "VisualFilter = %d\nGridIntensity = %d\n", s->visual_filter, s->grid_intensity);
+-#ifdef __ANDROID__
+     fprintf(f, "DisplayAspect = %d\n", s->display_aspect);
+-#endif
+     fprintf(f, "ScanlineIntensity = %d\nCrtIntensity = %d\n", s->scanline_intensity, s->crt_intensity);
+ #ifdef ARCADE_STAGE_EFFECTS
+     fprintf(f, "GameOutlines = %d\n", s->game_outlines);
+--- a/runner/cyc/cyc_ui_menu.c
++++ b/runner/cyc/cyc_ui_menu.c
+@@ -353,11 +353,9 @@
+ 
+     add(RECOMP_RUNTIME_UI_KEY_FULLSCREEN, graphics, "Modo de pantalla", NULL,
+         RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, fullscreen, 2, NULL);
+-#ifdef __ANDROID__
+     add(ARCADE_ASPECT_KEY, graphics, "Relación de aspecto", NULL,
+         RECOMP_RUNTIME_UI_CHOICE, 0, ARCADE_ASPECT_COUNT - 1, 1,
+         arcade_aspect_names, ARCADE_ASPECT_COUNT, NULL);
+-#endif
+     add(RECOMP_RUNTIME_UI_KEY_INTEGER_SCALE, graphics, "Escalado entero", NULL,
+         RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
+     if (extras && extras->view_modes && extras->set_view_mode) {

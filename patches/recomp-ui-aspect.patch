@@ -1,0 +1,71 @@
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -14231,8 +14231,9 @@
+ };
+ 
+ ArcadeFrame arcade_launcher_frame(ArcadeRect pixels, const LauncherModel* model) {
+-#if defined(__ANDROID__) && defined(ARCADE_NATIVE_MENU)
+-    const ArcadeAspect aspect = arcade_display_aspect(model->s.arcade_display_aspect, 256, 240);
++#if defined(ARCADE_NATIVE_MENU) && defined(ARCADE_STAGE_EFFECTS)
++    const ArcadeAspect aspect = arcade_display_aspect(model->s.arcade_display_aspect, 256, 240,
++                                                       pixels.w, pixels.h);
+     return arcade_frame_layout_aspect_style(pixels.w, pixels.h, aspect.w, aspect.h,
+                                             model->s.arcade_frame_mode);
+ #elif defined(ARCADE_STAGE_EFFECTS)
+@@ -14591,16 +14592,16 @@
+     };
+ #ifdef __ANDROID__
+     option("MODO DE PANTALLA:", "COMPLETA", y, false);
++#else
++    if (option("MODO DE PANTALLA:", m->s.fullscreen ? "COMPLETA" : "VENTANA", y))
++        launcher_model_set_fullscreen(m, !m->s.fullscreen);
++#endif
+ #ifdef ARCADE_NATIVE_MENU
+     int& aspect = m->s.arcade_display_aspect;
+     if (!arcade_aspect_valid(aspect)) aspect = ARCADE_ASPECT_NATIVE;
+     const int shift = option("RELACIÓN DE ASPECTO:", arcade_aspect_names[aspect], y += rows.canvas.row);
+     aspect = (aspect + shift + ARCADE_ASPECT_COUNT) % ARCADE_ASPECT_COUNT;
+     ++aspect_rows;
+-#endif
+-#else
+-    if (option("MODO DE PANTALLA:", m->s.fullscreen ? "COMPLETA" : "VENTANA", y))
+-        launcher_model_set_fullscreen(m, !m->s.fullscreen);
+ #endif
+     if (option("ESCALADO ENTERO:", arcade_yes_no(m->s.integer_scale), y += rows.canvas.row))
+         launcher_model_toggle_integer_scale(m);
+@@ -14915,7 +14916,7 @@
+     float extra_gap = 0;
+     if (page == ArcadeOptionsPage::Graphics) {
+         extra_gap -= arcade_graphics_lift_rows * canvas.row;
+-#if defined(__ANDROID__) && defined(ARCADE_STAGE_EFFECTS)
++#if defined(ARCADE_NATIVE_MENU) && defined(ARCADE_STAGE_EFFECTS)
+         // The aspect-ratio row needs room between the title and the footer.
+         extra_gap -= canvas.row;
+ #endif
+@@ -16088,10 +16089,12 @@
+                 const int style = m->s.arcade_frame_mode;
+                 const bool framed = style != ARCADE_FRAME_OFF;
+                 const ArcadeFrame layout = arcade_launcher_frame(pixels, m);
+-#if defined(__ANDROID__) && defined(ARCADE_NATIVE_MENU)
+-                const ArcadeAspect aspect = arcade_display_aspect(m->s.arcade_display_aspect, width, height);
+-                const ArcadeRect picture = arcade_fit_aspect_picture(framed ? layout.inner : pixels,
+-                    aspect.w, aspect.h, height, m->s.integer_scale);
++#ifdef ARCADE_NATIVE_MENU
++                const int mode = m->s.arcade_display_aspect;
++                const ArcadeAspect aspect = arcade_display_aspect(mode, width, height, pixels.w, pixels.h);
++                const ArcadeRect area = framed ? layout.inner : pixels;
++                const ArcadeRect picture = mode == ARCADE_ASPECT_STRETCH ? area :
++                    arcade_fit_aspect_picture(area, aspect.w, aspect.h, height, m->s.integer_scale);
+ #else
+                 const ArcadeRect picture = arcade_fit_picture(framed ? layout.inner : pixels,
+                     width, height, m->s.integer_scale);
+--- a/src/common/backends/imgui/arcade_menu_canvas.h
++++ b/src/common/backends/imgui/arcade_menu_canvas.h
+@@ -45,6 +45,7 @@
+         {"MODO DE PANTALLA", "SCREEN MODE"}, {"COMPLETA", "FULLSCREEN"},
+         {"VENTANA", "WINDOW"}, {"PANTALLA COMPLETA", "FULLSCREEN"},
+         {"RELACION DE ASPECTO", "ASPECT RATIO"}, {"NATIVA", "NATIVE"},
++        {"ESTIRAR", "STRETCH"},
+         {"NATIVO", "NATIVE"}, {"ESCALADO ENTERO", "INTEGER SCALE"},
+         {"MODO DE VISTA", "VIEW MODE"}, {"16:9 FIJO", "FIXED 16:9"},
+         {"ADAPTATIVO", "ADAPTIVE"},

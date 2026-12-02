@@ -2,18 +2,27 @@ find_package(Git REQUIRED)
 
 # Stage the pinned dependencies with the Arcade Bros 1.0.9 UI/runtime changes.
 function(kong_stage_dependency name original output)
-    set(patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/${name}.patch")
-    file(SHA256 "${patch}" revision)
+    set(patches "${name}.patch" ${ARGN})
     file(SHA256 "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" branding_revision)
-    string(SHA256 revision "${revision};${branding_revision};${original}")
+    set(revisions "${branding_revision};${original}")
+    foreach(patch IN LISTS patches)
+        set(path "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}")
+        file(SHA256 "${path}" digest)
+        list(APPEND revisions "${digest}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    endforeach()
+    string(SHA256 revision "${revisions}")
     string(SUBSTRING "${revision}" 0 10 id)
-    set(staged "${CMAKE_CURRENT_BINARY_DIR}/d/${id}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch}")
+    set(stage_root "${CMAKE_CURRENT_BINARY_DIR}/d")
+    set(staged "${stage_root}/${id}")
     if(NOT EXISTS "${staged}/.prepared")
         file(MAKE_DIRECTORY "${staged}")
         file(COPY "${original}/" DESTINATION "${staged}" PATTERN ".git" EXCLUDE)
-        execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${patch}"
-            WORKING_DIRECTORY "${staged}" COMMAND_ERROR_IS_FATAL ANY)
+        foreach(patch IN LISTS patches)
+            execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${stage_root}"
+                "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/${patch}"
+                WORKING_DIRECTORY "${staged}" COMMAND_ERROR_IS_FATAL ANY)
+        endforeach()
         if(name STREQUAL "recomp-ui")
             kong_brand_menu("${staged}")
         elseif(name STREQUAL "nesrecomp")
@@ -29,6 +38,9 @@ function(kong_brand_menu directory)
     file(READ "${file}" source)
     string(REPLACE "ARCADE BROS 1983 RECOMP" "ARCADE KONG RECOMP" source "${source}")
     string(REPLACE "mario_bros_titulo.png" "arcade_kong_logo.png" source "${source}")
+    # The main blue in assets/img/arcade_kong_logo.png is #4240FF.
+    string(REPLACE "label_color = IM_COL32(222, 54, 14, 255)"
+        "label_color = IM_COL32(66, 64, 255, 255)" source "${source}")
     # The attached Kong title is taller than the Bros logo. Keep the same
     # vertical space above the options while preserving the artwork's ratio.
     string(REPLACE

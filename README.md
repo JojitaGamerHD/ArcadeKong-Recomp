@@ -12,6 +12,8 @@ Usa las flechas para moverte, **Z** para saltar y **Esc** o **R1** para abrir la
 
 En **Pausa → Opciones → Colores**, puedes cambiar los tres tonos de Mario y guardar hasta ocho presets. En **Gráficos** puedes cambiar el marco, aplicar un filtro, activar bordes y sombras, ajustar la intensidad de las sombras y elegir el color de fondo. **Idioma** permite cambiar entre español e inglés.
 
+En **Gráficos → Relación de aspecto**, **Estirar** llena el área disponible aunque esté activado el escalado entero. Si hay un marco, el juego ocupa todo su interior.
+
 Con **120** o **180 FPS**, el motor genera cuadros intermedios cuando puede reconstruir el movimiento a partir de los sprites de la NES. **INT** en el indicador de FPS mide esos cuadros. Audio, controles y lógica mantienen la cadencia original.
 
 El récord **TOP** queda en `kong-record.dat` junto a la configuración. Para conservarlo al actualizar el ZIP de Windows, copia ese archivo junto al ejecutable nuevo.
@@ -40,4 +42,4 @@ El ajuste de audio reproduce **Overworld Theme** de Louswan, incluida bajo CC0 1
 
 En Windows, ejecuta `tools/crear_zip.ps1` después de compilar Release. Extrae la carpeta completa y abre `ArcadeKongRecomp.exe`.
 
-En Android, instala el APK ARM64, abre **Cargar ROM** y selecciona tu copia de Donkey Kong para NES. Usa los controles físicos de la consola o un mando en el teléfono. **Relación de aspecto** permite elegir **Nativa**, **1:1**, **4:3** o **16:9**. **Límite de FPS** ofrece **60** y **120**. El SDK, el NDK, SDL2, Ninja, un JDK y Python se pasan a `tools/android/crear_apk.ps1`.
+En Android, instala el APK ARM64, abre **Cargar ROM** y selecciona tu copia de Donkey Kong para NES. Usa los controles físicos de la consola o un mando en el teléfono. **Relación de aspecto** permite elegir **Nativa**, **1:1**, **4:3**, **16:9** o **Estirar**. **Límite de FPS** ofrece **60** y **120**. El SDK, el NDK, SDL2, Ninja, un JDK y Python se pasan a `tools/android/crear_apk.ps1`.

@@ -18,8 +18,8 @@ if(NOT EXISTS "${NESRECOMP_ROOT}/runner/cyc/cyc.cmake" OR
 endif()
 
 include(cmake/ArcadeBase.cmake)
-kong_stage_dependency(nesrecomp "${NESRECOMP_ROOT}" engine)
-kong_stage_dependency(recomp-ui "${KONG_RECOMP_UI_ROOT}" arcade_ui)
+kong_stage_dependency(nesrecomp "${NESRECOMP_ROOT}" engine nesrecomp-aspect.patch)
+kong_stage_dependency(recomp-ui "${KONG_RECOMP_UI_ROOT}" arcade_ui recomp-ui-aspect.patch)
 
 set(CYC_DIR "${engine}/runner/cyc")
 set(RECOMP_UI_ROOT "${arcade_ui}" CACHE PATH "Staged Arcade UI" FORCE)
