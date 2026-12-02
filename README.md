@@ -36,7 +36,7 @@ CMake prepara copias de las dependencias bajo `build/d` y aplica los parches de 
 
 ## Música de fondo
 
-El ajuste de audio reproduce **Overworld Theme** de Louswan, incluida bajo CC0 1.0. La pista espera la fanfarria del nivel y se silencia durante Game Over. Para usar tu propia pista en Windows, coloca `stage1.m4a` en la carpeta `Music` junto al ejecutable si lo abres desde el Explorador. [Pista y licencia](https://opengameart.org/content/overworld-theme-0)
+La opción **Música de fondo** reproduce **Overworld Theme** de Louswan durante la partida. Reemplaza el acompañamiento de las vigas y los remaches y conserva los efectos de sonido, incluidos los resortes de la fase de ascensores. Las melodías de inicio, victoria, martillo y aviso de tiempo siguen sonando con el audio original. Para usar tu propia pista en Windows, coloca `stage1.m4a` en la carpeta `Music` junto al ejecutable si lo abres desde el Explorador. [Pista y licencia CC0 1.0](https://opengameart.org/content/overworld-theme-0)
 
 ## Paquetes de prueba
 

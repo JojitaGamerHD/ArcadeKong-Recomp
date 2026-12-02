@@ -18,7 +18,7 @@ if(NOT EXISTS "${NESRECOMP_ROOT}/runner/cyc/cyc.cmake" OR
 endif()
 
 include(cmake/ArcadeBase.cmake)
-kong_stage_dependency(nesrecomp "${NESRECOMP_ROOT}" engine nesrecomp-aspect.patch)
+kong_stage_dependency(nesrecomp "${NESRECOMP_ROOT}" engine nesrecomp-aspect.patch nesrecomp-music.patch)
 kong_stage_dependency(recomp-ui "${KONG_RECOMP_UI_ROOT}" arcade_ui recomp-ui-aspect.patch)
 
 set(CYC_DIR "${engine}/runner/cyc")
@@ -75,7 +75,7 @@ set_source_files_properties("${CYC_DIR}/cyc_host.c" PROPERTIES
     COMPILE_DEFINITIONS "main=arcade_kong_host_main")
 target_compile_features(${host} PRIVATE c_std_11 cxx_std_17)
 target_compile_definitions(${host} PRIVATE
-    ARCADE_NATIVE_MENU ARCADE_STAGE_EFFECTS
+    ARCADE_NATIVE_MENU ARCADE_STAGE_EFFECTS ARCADE_KONG_AUDIO
     CYC_GAME_PLAYERS=2 NESRECOMP_GAME_PLAYERS=2 CYC_GAME_REGION=0)
 target_include_directories(${host} PRIVATE
     src ${NESRECOMP_CYC_INCLUDE_DIRS}

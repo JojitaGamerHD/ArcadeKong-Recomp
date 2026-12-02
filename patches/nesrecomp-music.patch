@@ -1,0 +1,58 @@
+--- a/runner/cyc/hw_machine.c
++++ b/runner/cyc/hw_machine.c
+@@ -7,6 +7,10 @@
+  * See hw_internal.h for the timing model.
+  */
+ #include "hw_internal.h"
++#ifdef ARCADE_KONG_AUDIO
++#include "cpu6502.h"
++#include "kong_audio.h"
++#endif
+ 
+ #include "cyc_core.h"
+ #include "cyc_mod.h"
+@@ -271,6 +275,13 @@
+         hw.data_bus = hw_rom_read_override(addr,hw.data_bus);
+     } else if (addr < 0x2000) {
+         hw.data_bus = hw.ram[addr & 0x7FF];
++#ifdef ARCADE_KONG_AUDIO
++        /* These three instructions in the verified NES revision read the
++         * background request. Keep the ROM's other reads and effects intact. */
++        const uint16_t pc = cpu.pc | 0x4000;
++        if (addr == 0xfc && (pc == 0xfc9d || pc == 0xfd0f || pc == 0xfd1d))
++            hw.data_bus = kong_audio_background_request(hw.data_bus);
++#endif
+         hw.data_driven = 1;
+     } else if (addr < 0x4000) {
+         hw.data_bus = ppu_read(addr);
+--- a/runner/cyc/cyc_sdl.c
++++ b/runner/cyc/cyc_sdl.c
+@@ -2182,6 +2182,8 @@
+             cyc_set_controller(1, buttons[1]);
+             zapper_mouse_frame();
+             }
++            if (s_extras && s_extras->audio_mix_options)
++                s_extras->audio_mix_options(s_extras->ctx, s_set.music_enabled, s_set.music_volume);
+             cyc_session_frame_begin();
+             cyc_run_frame();
+             cyc_session_frame_end();
+@@ -2213,8 +2215,6 @@
+         int16_t pcm[4096];
+         size_t n;
+         while ((n = cyc_audio_read(pcm, 4096)) > 0) {
+-            if (s_extras && s_extras->audio_mix_options)
+-                s_extras->audio_mix_options(s_extras->ctx, s_set.music_enabled, s_set.music_volume);
+             cyc_session_audio_mix(pcm,n);
+             audio_samples_produced += n;
+             if (replay || !dev || fast || open || inactive || !s_set.audio_enabled)
+--- a/runner/cyc/cyc_ui_menu.c
++++ b/runner/cyc/cyc_ui_menu.c
+@@ -833,7 +833,7 @@
+     /* ARCADE_OPTIONS_V070 */
+     add("cyc.arcade.vsync", "Gráficos", "VSync", "Solo se aplica con el limite de 60 FPS.", RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
+     CycZapperState gun;
+-    add("cyc.arcade.music_enabled", "Audio", "M\xC3\xBAsica de fondo", "Repite assets/music/stage1.m4a.", RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
++    add("cyc.arcade.music_enabled", "Audio", "M\xC3\xBAsica de fondo", "Sustituye la pista de fondo durante la partida.", RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
+     add("cyc.arcade.music_volume", "Audio", "Volumen de m\xC3\xBAsica", "Volumen propio de la pista externa.", RECOMP_RUNTIME_UI_INT, 0, 100, 5, NULL, 0, NULL);
+     cyc_zapper_state(&gun);
+     if (gun.port) {

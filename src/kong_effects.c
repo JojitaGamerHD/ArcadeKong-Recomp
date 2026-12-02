@@ -4,6 +4,7 @@
 #include "cyc_host_extras.h"
 #include "cyc_render.h"
 #include "music.h"
+#include "kong_audio.h"
 #include "kong_records.h"
 #include "native_menu.h"
 #include "native_mode.h"
@@ -15,7 +16,9 @@ enum {
     WIDTH = 256, HEIGHT = 240, PIXELS = WIDTH * HEIGHT,
     MARIO_OWNER = 1, PAULINE_FIRST_SLOT = 58, PAULINE_OWNER = 17,
     KONG_FALL_FIRST_SLOT = 20, KONG_FALL_SLOT_COUNT = 24, KONG_FALL_FIRST_TILE = 0x40,
-    KONG_OWNER = 18, STAGE_CLEAR_ADDRESS = 0x9a,
+    KONG_OWNER = 18,
+    STAGE_ADDRESS = 0x53, ACTIVE_PLAY_ADDRESS = 0x59, STAGE_CLEAR_ADDRESS = 0x9a,
+    BACKGROUND_REQUEST_ADDRESS = 0xfc, BACKGROUND_REQUEST_BITS = 0x12,
     SHADOW_X = ARCADE_SPRITE_SHADOW_X, SHADOW_Y = ARCADE_SPRITE_SHADOW_Y
 };
 static bool outlines, shadows, playfield;
@@ -424,18 +427,32 @@ static void power_on(void *ctx)
 static void update_level_music(bool frame_begin)
 {
     const uint8_t *ram = cyc_cpu_ram();
-    const unsigned course = ram[0x53] ? ((unsigned)ram[0x54] << 8) | ram[0x53] : 0;
+    const unsigned stage = ram[STAGE_ADDRESS];
+    const unsigned course = stage ? ((unsigned)ram[0x54] << 8) | stage : 0;
     if (course != music_course) {
         music_course = course;
         music_ready = false;
         arcade_music_reset();
     }
-    // $59 admits active play after the stage introduction, $F3 sequences its
-    // native fanfare. Bit 7 of Mario's status is set during his death.
-    const bool game_over = !ram[0x55] && (ram[0x5e] & 0x80);
-    const bool ready = playfield && course && ram[0x59] && !ram[0xf3] &&
-                       !ram[0x58] && !game_over && kong_title_cursor() < 0;
-    if (frame_begin || !ready) music_ready = ready;
+    // The native driver can override the normal background with its own
+    // cues, including the hammer and the low-timer warning.
+    const bool native_cue = (ram[BACKGROUND_REQUEST_ADDRESS] & ~BACKGROUND_REQUEST_BITS) != 0;
+    const bool ready = stage && playfield && ram[ACTIVE_PLAY_ADDRESS] &&
+                       !ram[0xf3] && !ram[0x58] && !(ram[0x5e] & 0x80) &&
+                       !ram[STAGE_CLEAR_ADDRESS] && !native_cue &&
+                       kong_title_cursor() < 0;
+    if (frame_begin)
+        music_ready = ready && music_enabled && music_volume > 0 &&
+                      arcade_menu_active() && arcade_menu_rom_ready() && arcade_music_frame_count() != 0;
+    else if (!ready)
+        music_ready = false;
+}
+
+uint8_t kong_audio_background_request(uint8_t request)
+{
+    if (music_ready && arcade_menu_mode() != ARCADE_MODE_NONE && cyc_cpu_ram()[ACTIVE_PLAY_ADDRESS])
+        return (uint8_t)(request & ~BACKGROUND_REQUEST_BITS);
+    return request;
 }
 
 static void begin_frame(void *ctx)
