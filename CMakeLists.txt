@@ -18,8 +18,11 @@ if(NOT EXISTS "${NESRECOMP_ROOT}/runner/cyc/cyc.cmake" OR
 endif()
 
 include(cmake/ArcadeBase.cmake)
-kong_stage_dependency(nesrecomp "${NESRECOMP_ROOT}" engine nesrecomp-aspect.patch nesrecomp-music.patch)
-kong_stage_dependency(recomp-ui "${KONG_RECOMP_UI_ROOT}" arcade_ui recomp-ui-aspect.patch)
+kong_stage_dependency(nesrecomp "${NESRECOMP_ROOT}" engine
+    nesrecomp-aspect.patch nesrecomp-music.patch nesrecomp-pacing.patch
+    nesrecomp-portable-data.patch nesrecomp-text-priority.patch)
+kong_stage_dependency(recomp-ui "${KONG_RECOMP_UI_ROOT}" arcade_ui
+    recomp-ui-aspect.patch recomp-ui-pause.patch recomp-ui-portable-data.patch)
 
 set(CYC_DIR "${engine}/runner/cyc")
 set(RECOMP_UI_ROOT "${arcade_ui}" CACHE PATH "Staged Arcade UI" FORCE)
@@ -47,20 +50,20 @@ if(ANDROID)
         tools/android/frame_performance.c tools/android/music_android.cpp)
     set_target_properties(${host} PROPERTIES C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
-    include(CheckIPOSupported)
-    check_ipo_supported(RESULT kong_ipo)
-    if(kong_ipo)
-        set_property(TARGET ${host} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
-    endif()
     target_include_directories(${host} PRIVATE tools/android)
 else()
     set(host ArcadeKongRecomp)
-    add_executable(${host} WIN32 src/main.c src/music.cpp)
+    add_executable(${host} WIN32 src/main.c src/music.cpp src/portable_data.c)
     target_compile_definitions(${host} PRIVATE
-        _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE ARCADE_PC_BACKGROUND)
+        _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE ARCADE_PC_BACKGROUND ARCADE_KONG_PORTABLE_DATA)
     target_compile_options(${host} PRIVATE /utf-8)
     target_link_options(${host} PRIVATE /ENTRY:mainCRTStartup)
     target_link_libraries(${host} PRIVATE mfplat mfreadwrite mfuuid ole32 comdlg32)
+endif()
+include(CheckIPOSupported)
+check_ipo_supported(RESULT kong_ipo)
+if(kong_ipo)
+    set_property(TARGET ${host} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 endif()
 target_sources(${host} PRIVATE
     src/native_mode.c

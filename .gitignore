@@ -2,6 +2,7 @@
 /build/
 /dist/
 /rom/
+/Datos/
 *.nes
 config.ini
 rom.cfg

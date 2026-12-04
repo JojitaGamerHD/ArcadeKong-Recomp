@@ -1,0 +1,22 @@
+--- a/runner/cyc/cyc_settings.c
++++ b/runner/cyc/cyc_settings.c
+@@ -4,6 +4,9 @@
+ #include "cyc_settings.h"
+ #include "cyc_arcade_aspect.h"
+ #include "cyc_arcade_filter.h"
++#ifdef ARCADE_KONG_PORTABLE_DATA
++#include "portable_data.h"
++#endif
+ #ifdef ARCADE_NATIVE_MENU
+ #include "arcade_language.h"
+ #endif
+@@ -50,6 +53,9 @@
+ 
+ const char *cyc_settings_default_path(void)
+ {
++#ifdef ARCADE_KONG_PORTABLE_DATA
++    if (kong_portable_data_active()) return "config.ini";
++#endif
+     static char path[1024];
+     char dir[900] = ".";
+ #ifdef _WIN32

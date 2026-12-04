@@ -13,6 +13,7 @@
 #include "native_menu.h"
 #include "native_mode.h"
 #include "native_title_audio.h"
+#include "portable_data.h"
 
 enum { PATH_CAPACITY = 1024, ROM_BYTES = 16 + 16384 + 8192 };
 static SDL_Window *game_window;
@@ -136,17 +137,28 @@ int main(int argc, char **argv)
     cyc_native_display_name = "Arcade Kong Recomp";
     SDL_SetMainReady();
     integrated_menu = argc == 1 || !strcmp(argv[1], "--arcade-menu");
+    int first = 2;
+    if (integrated_menu && argc > first && argv[first][0] != '-') {
+        const char *path = argv[first++];
+        // Resolve a relative ROM before the normal launcher enters Datos.
+        if (first == argc) {
+            const DWORD length = GetFullPathNameA(path, sizeof(rom_path), rom_path, NULL);
+            if (!length || length >= sizeof(rom_path)) return 2;
+        } else {
+            if (strlen(path) >= sizeof(rom_path)) return 2;
+            strcpy(rom_path, path);
+        }
+        if (!supported_rom(rom_path)) return 2;
+    }
+    // CLI options can supply paths relative to the caller's working directory.
+    if (integrated_menu && argc <= first && !kong_portable_data_enter())
+        fprintf(stderr, "[arcade datos] No se pudo preparar Datos. Se usará la ubicación anterior.\n");
     const char *config = cyc_settings_default_path();
     for (int i = 1; i + 1 < argc; ++i)
         if (!strcmp(argv[i], "--config")) config = argv[i + 1];
     kong_records_set_config(config);
     if (!integrated_menu) return arcade_kong_host_main(argc, argv);
 
-    int first = 2;
-    if (argc > first && argv[first][0] != '-') {
-        if (strlen(argv[first]) >= sizeof(rom_path) || !supported_rom(argv[first])) return 2;
-        strcpy(rom_path, argv[first++]);
-    }
     const char *slash = strrchr(config, '/');
     const char *backslash = strrchr(config, '\\');
     if (backslash && (!slash || backslash > slash)) slash = backslash;

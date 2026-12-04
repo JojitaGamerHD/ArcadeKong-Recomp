@@ -1,0 +1,18 @@
+--- a/src/common/backends/imgui/runtime_ui_imgui.cpp
++++ b/src/common/backends/imgui/runtime_ui_imgui.cpp
+@@ -828,7 +828,14 @@
+             const char* status = ui->status;
+             if (!std::strcmp(status, "Done")) status = "";
+             else if (!std::strcmp(status, "Saved")) status = "GUARDADO";
+-            canvas.text(status, canvas.middle, 718);
++            if (*status) {
++                const auto text = arcade_menu_text(canvas.language, status);
++                const float pixels = canvas.body * canvas.scale;
++                const float actual_width = canvas.font->CalcTextSizeA(pixels, FLT_MAX, 0, text.c_str()).x;
++                const float allowed_width = (panel_width - 32.0f) * canvas.scale;
++                const float fit = actual_width > allowed_width ? allowed_width / actual_width : 1.0f;
++                canvas.text(status, canvas.middle, 718, canvas.white, 0.5f, canvas.body * fit);
++            }
+             recomp_runtime_ui_advance_status(ui, ImGui::GetIO().DeltaTime * 60.0f);
+         }
+     }

@@ -164,8 +164,7 @@ extern "C" int arcade_music_load_default(void) {
     const DWORD n = GetModuleFileNameW(nullptr, file, 32768);
     if (!n || n >= 32768) { music.clear(); cursor = 0; return 0; }
     try {
-        // Portable user data lives in Datos/, the launcher's working directory.
-        // A privately supplied track stays outside the generic Bin/ package.
+        // Datos is the normal Windows launcher's working directory.
         wchar_t local[32768];
         const DWORD length = GetFullPathNameW(L"Music\\stage1.m4a", 32768, local, nullptr);
         if (length && length < 32768 && load_if_present(local)) return 1;

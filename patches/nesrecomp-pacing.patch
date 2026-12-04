@@ -1,0 +1,94 @@
+--- a/runner/cyc/cyc_sdl.c
++++ b/runner/cyc/cyc_sdl.c
+@@ -318,6 +318,10 @@
+ static int           s_tex_w, s_tex_h;
+ /* ARCADE_SMOOTH_PRESENT_V090: upload dimensions may exceed logical pixels. */
+ static unsigned      s_picture_scale = 1, s_texture_scale;
++/* Within one guest frame, surplus presents can reuse an unchanged native
++ * picture. Intermediate pictures share a scratch buffer, so always upload them. */
++static SDL_Texture *s_uploaded_texture;
++static const uint32_t *s_uploaded_picture;
+ static unsigned      s_arcade_present_part, s_arcade_present_parts = 1;
+ static bool          s_bar;          /* dev builds: the drive bar */
+ static long          s_frames_done;
+@@ -1646,11 +1650,15 @@
+         if (!s_sharp_tex) return false;
+         SDL_SetTextureScaleMode(s_sharp_tex, SDL_ScaleModeLinear);
+     }
+-    void *expanded;
+-    int pitch;
+-    if (SDL_LockTexture(s_sharp_tex, NULL, &expanded, &pitch) != 0) return false;
+-    arcade_expand_2x(expanded, (size_t)pitch / sizeof(uint32_t), pixels, w, h);
+-    SDL_UnlockTexture(s_sharp_tex);
++    if (s_sharp_tex != s_uploaded_texture || pixels != s_uploaded_picture) {
++        void *expanded;
++        int pitch;
++        if (SDL_LockTexture(s_sharp_tex, NULL, &expanded, &pitch) != 0) return false;
++        arcade_expand_2x(expanded, (size_t)pitch / sizeof(uint32_t), pixels, w, h);
++        SDL_UnlockTexture(s_sharp_tex);
++        s_uploaded_texture = s_sharp_tex;
++        s_uploaded_picture = pixels;
++    }
+     return SDL_RenderCopy(s_ren, s_sharp_tex, NULL, dest) == 0;
+ }
+ #endif
+@@ -1703,7 +1711,16 @@
+     }
+ #endif
+     if (!drawn) {
++#ifdef CYC_WITH_RECOMP_UI
++        if (s_picture_scale != 1 || s_tex != s_uploaded_texture || pic != s_uploaded_picture) {
++            if (SDL_UpdateTexture(s_tex, NULL, pic, w * 4) == 0 && s_picture_scale == 1) {
++                s_uploaded_texture = s_tex;
++                s_uploaded_picture = pic;
++            }
++        }
++#else
+         SDL_UpdateTexture(s_tex, NULL, pic, w * 4);
++#endif
+         SDL_RenderCopy(s_ren, s_tex, NULL, &dst);
+     }
+ #ifdef ARCADE_NATIVE_MENU
+@@ -1998,6 +2015,8 @@
+ #endif
+         s_arcade_present_part = 0;
+         s_arcade_present_parts = 1;
++        s_uploaded_texture = NULL;
++        s_uploaded_picture = NULL;
+         vpad_tick(s_frames_done);
+         cyc_tcp_poll();
+         tcp_tick();
+@@ -2390,16 +2409,29 @@
+ #elif defined(ARCADE_PC_BACKGROUND)
+                 /* Spread late subframes instead of submitting several to the
+                  * compositor in a burst. Leave time for the next NES step. */
+-                const Uint64 spacing = frame_ticks * 3 / (5 * (Uint64)arcade_partes);
+-                const Uint64 earliest = last_draw_started + spacing;
+-                if (objetivo < earliest) objetivo = earliest;
++                const Uint64 slot = frame_ticks / (Uint64)arcade_partes;
+                 const Uint64 draw_cost = pc_presents
+                     ? (pc_draw_ticks + pc_swap_ticks) / pc_presents : freq / 1000;
+                 const Uint64 reserve = draw_cost + freq / 4000;
+                 if (next <= actual || next - actual <= reserve) break;
+                 const Uint64 slack = next - actual - reserve;
+                 const Uint64 timer_margin = freq / 5000;
+-                const Uint64 latest = actual + (slack > timer_margin ? slack - timer_margin : 0);
++                Uint64 latest = actual + (slack > timer_margin ? slack - timer_margin : 0);
++                Uint64 spacing = slot * 3 / 5;
++                if (arcade_partes == 3) {
++                    /* Share the remaining budget instead of bunching both
++                     * extra presents against the next guest step. */
++                    const Uint64 remaining = (Uint64)(arcade_partes - fraccion);
++                    const Uint64 available = latest - last_draw_started;
++                    spacing = SDL_min(spacing, available / remaining);
++                    if (spacing < slot / 3) {
++                        if (remaining > 1) continue;
++                        break;
++                    }
++                    latest -= spacing * (remaining - 1);
++                }
++                const Uint64 earliest = last_draw_started + spacing;
++                if (objetivo < earliest) objetivo = earliest;
+                 if (objetivo > latest) objetivo = latest;
+ #endif
+                 if (objetivo > actual) {

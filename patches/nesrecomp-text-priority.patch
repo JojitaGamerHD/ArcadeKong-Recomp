@@ -1,0 +1,76 @@
+--- a/runner/cyc/cyc_render.h
++++ b/runner/cyc/cyc_render.h
+@@ -63,7 +63,9 @@
+  * evaluation, hits and overflow remain unchanged. The capture travels in a
+  * separate presentation savestate record. */
+ void cyc_render_capture_background(bool enabled);
+-bool cyc_render_background(uint32_t *out); /* 256x240 ARGB, false if disabled */
++bool cyc_render_background(uint32_t *out); /* 256x240 ARGB, false if unavailable */
++/* Exact background color under a sprite, or fallback before capture is ready. */
++uint32_t cyc_render_background_pixel(unsigned pixel, uint32_t fallback);
+ extern bool cyc_background_enabled;
+ extern uint8_t cyc_background_pipe[4];
+ void cyc_render_background_output(unsigned pixel, unsigned emphasis, bool grey);
+--- a/runner/cyc/cyc_mod.c
++++ b/runner/cyc/cyc_mod.c
+@@ -76,24 +76,33 @@
+ unsigned cyc_render_sprite_owner(unsigned slot) { return cyc_sprite_enabled&&slot<64?cyc_sprite_capture.oam_owner[slot]:0; }
+ uint8_t cyc_background_pipe[4];
+ static uint16_t background_frame[256*240];
+-static bool background_registered;
++static bool background_registered, background_ready;
+ static int save_background(uint8_t *out,int capacity) {
+-    if(!cyc_background_enabled)return 0;
++    if(!cyc_background_enabled||!background_ready)return 0;
+     const int size=8+(int)sizeof background_frame;
+     if(capacity<size)return -1;
+     memcpy(out,"BG01",4);memcpy(out+4,cyc_background_pipe,4);
+     memcpy(out+8,background_frame,sizeof background_frame);return size;
+ }
+ static int validate_background(const uint8_t *in,int length) {
+-    if(!cyc_background_enabled)return length==0;
+-    if(!in||length!=8+(int)sizeof background_frame||memcmp(in,"BG01",4))return 0;
++    /* Older native-rate saves did not record the background. */
++    if (!length) return 1;
++    if(!cyc_background_enabled||!in||length!=8+(int)sizeof background_frame||memcmp(in,"BG01",4))return 0;
+     for(int i=0;i<4;i++)if(in[4+i]>63)return 0;
+     for(unsigned i=0;i<256*240;i++){uint16_t value;memcpy(&value,in+8+i*2,2);if(value>511)return 0;}
+     return 1;
+ }
+ static int load_background(const uint8_t *in,int length) {
+     if(!validate_background(in,length))return 0;
+-    if(length){memcpy(cyc_background_pipe,in+4,4);memcpy(background_frame,in+8,sizeof background_frame);}cyc_render_sprite_reset();return 1;
++    background_ready = length != 0;
++    if (background_ready) {
++        memcpy(cyc_background_pipe, in + 4, sizeof cyc_background_pipe);
++        memcpy(background_frame, in + 8, sizeof background_frame);
++    } else {
++        memset(cyc_background_pipe, 0, sizeof cyc_background_pipe);
++    }
++    cyc_render_sprite_reset();
++    return 1;
+ }
+ void cyc_render_capture_background(bool enabled) {
+     if(enabled&&!background_registered){
+@@ -104,14 +113,20 @@
+         background_registered=true;
+     }
+     cyc_background_enabled=enabled;
++    background_ready = false;
+     memset(cyc_background_pipe,0,sizeof cyc_background_pipe);memset(background_frame,0,sizeof background_frame);
+ }
+ void cyc_render_background_output(unsigned pixel,unsigned emphasis,bool grey) {
+     uint8_t value=cyc_background_pipe[3];if(grey)value&=0x30;
+     background_frame[pixel]=(uint16_t)(value|(emphasis<<6));
++    if (pixel == 256 * 240 - 1) background_ready = true;
++}
++uint32_t cyc_render_background_pixel(unsigned pixel, uint32_t fallback) {
++    if (!cyc_background_enabled || !background_ready || pixel >= 256 * 240) return fallback;
++    return hw_palette_argb[background_frame[pixel]];
+ }
+ bool cyc_render_background(uint32_t *out) {
+-    if(!cyc_background_enabled||!out)return false;
++    if(!cyc_background_enabled||!background_ready||!out)return false;
+     for(unsigned i=0;i<256*240;i++)out[i]=hw_palette_argb[background_frame[i]];
+     return true;
+ }

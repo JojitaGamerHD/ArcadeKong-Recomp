@@ -16,7 +16,11 @@ En **Gráficos → Relación de aspecto**, **Estirar** llena el área disponible
 
 Con **120** o **180 FPS**, el motor genera cuadros intermedios cuando puede reconstruir el movimiento a partir de los sprites de la NES. **INT** en el indicador de FPS mide esos cuadros. Audio, controles y lógica mantienen la cadencia original.
 
-El récord **TOP** queda en `kong-record.dat` junto a la configuración. Para conservarlo al actualizar el ZIP de Windows, copia ese archivo junto al ejecutable nuevo.
+### Datos del portable en Windows
+
+Al abrir el ejecutable, se crea `Datos` a su lado. Ahí quedan los ajustes y presets en `config.ini`, el récord en `kong-record.dat`, la ruta de la ROM en `rom.cfg`, las capturas de **F12** y los estados guardados en `saves`.
+
+Para actualizar una instalación anterior, extrae el ZIP en la misma carpeta y abre el juego. El primer arranque copia los archivos antiguos a `Datos`, conserva los originales y da prioridad a lo que ya exista en `Datos`. Si extraes una versión nueva en otra carpeta, copia `Datos` junto al ejecutable nuevo. La ROM sigue en la ubicación que elegiste.
 
 ## Compilar
 
@@ -36,7 +40,7 @@ CMake prepara copias de las dependencias bajo `build/d` y aplica los parches de 
 
 ## Música de fondo
 
-La opción **Música de fondo** reproduce **Overworld Theme** de Louswan durante la partida. Reemplaza el acompañamiento de las vigas y los remaches y conserva los efectos de sonido, incluidos los resortes de la fase de ascensores. Las melodías de inicio, victoria, martillo y aviso de tiempo siguen sonando con el audio original. Para usar tu propia pista en Windows, coloca `stage1.m4a` en la carpeta `Music` junto al ejecutable si lo abres desde el Explorador. [Pista y licencia CC0 1.0](https://opengameart.org/content/overworld-theme-0)
+La opción **Música de fondo** reproduce **Overworld Theme** de Louswan durante la partida. Reemplaza el acompañamiento de las vigas y los remaches y conserva los efectos de sonido, incluidos los resortes de la fase de ascensores. Las melodías de inicio, victoria, martillo y aviso de tiempo siguen sonando con el audio original. Para usar tu propia pista en Windows, coloca `stage1.m4a` en `Datos/Music`. Quita ese archivo para volver al tema incluido. [Pista y licencia CC0 1.0](https://opengameart.org/content/overworld-theme-0)
 
 ## Paquetes de prueba
 
