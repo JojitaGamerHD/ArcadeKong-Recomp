@@ -14,11 +14,13 @@ En **Pausa → Opciones → Colores**, puedes cambiar los tres tonos de Mario y 
 
 En **Gráficos → Relación de aspecto**, **Estirar** llena el área disponible aunque esté activado el escalado entero. Si hay un marco, el juego ocupa todo su interior.
 
+Windows x64 usa el mismo renderizador HLE con instrucciones SIMD que Arcade Bros.
+
 Con **120** o **180 FPS**, el motor genera cuadros intermedios cuando puede reconstruir el movimiento a partir de los sprites de la NES. **INT** en el indicador de FPS mide esos cuadros. Audio, controles y lógica mantienen la cadencia original.
 
 ### Datos del portable en Windows
 
-Al abrir el ejecutable, se crea `Datos` a su lado. Ahí quedan los ajustes y presets en `config.ini`, el récord en `kong-record.dat`, la ruta de la ROM en `rom.cfg`, las capturas de **F12** y los estados guardados en `saves`.
+El ZIP contiene `ArcadeKongRecomp.exe` y `Bin`. Los recursos y SDL están en `Bin`, las instrucciones y las huellas SHA-256 en `Bin/Documentacion` y los avisos de terceros en `Bin/Licencias`. Al abrir el ejecutable, se crea `Datos` a su lado. Ahí quedan los ajustes y presets en `config.ini`, el récord en `kong-record.dat`, la ruta de la ROM en `rom.cfg`, las capturas de **F12** y los estados guardados en `saves`.
 
 Para actualizar una instalación anterior, extrae el ZIP en la misma carpeta y abre el juego. El primer arranque copia los archivos antiguos a `Datos`, conserva los originales y da prioridad a lo que ya exista en `Datos`. Si extraes una versión nueva en otra carpeta, copia `Datos` junto al ejecutable nuevo. La ROM sigue en la ubicación que elegiste.
 

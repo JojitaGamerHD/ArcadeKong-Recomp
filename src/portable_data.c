@@ -103,6 +103,9 @@ bool kong_portable_data_enter(void)
     wchar_t *name = wcsrchr(legacy, L'\\');
     if (!name) return false;
     *name = L'\0';
+    // Packaged engines live in Bin, alongside the assets and SDL library.
+    name = wcsrchr(legacy, L'\\');
+    if (name && _wcsicmp(name + 1, L"Bin") == 0) *name = L'\0';
     active = join_path(data, legacy, L"Datos") && ensure_directory(data) &&
              migrate(legacy, data) && SetCurrentDirectoryW(data);
     return active;
