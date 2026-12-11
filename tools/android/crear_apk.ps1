@@ -76,6 +76,7 @@ $sdlJava = Join-Path $SdlSource 'android-project/app/src/main/java/org/libsdl/ap
 $java = @((Get-ChildItem -LiteralPath $sdlJava -File -Filter '*.java').FullName)
 if ($java.Count -lt 2) { throw 'Faltan las clases de SDL para Android.' }
 $java += Join-Path $PSScriptRoot 'ArcadeActivity.java'
+$java += Join-Path $PSScriptRoot 'BundledAssets.java'
 Invoke-Native (Join-Path $javaBin 'javac.exe') (@('--release', '8', '-encoding', 'UTF-8',
     '-classpath', $androidJar, '-d', $classes) + $java)
 $jar = Join-Path $stage 'classes.jar'

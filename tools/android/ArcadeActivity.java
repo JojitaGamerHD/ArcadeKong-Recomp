@@ -3,6 +3,7 @@ package io.github.jojitagamerhd.arcadekong;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -12,6 +13,7 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.widget.Toast;
+import io.github.jojitagamerhd.portable.BundledAssets;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
@@ -19,11 +21,9 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Map;
 
 public final class ArcadeActivity extends SDLActivity {
     private static final String TAG = "ArcadeKong";
@@ -71,7 +71,7 @@ public final class ArcadeActivity extends SDLActivity {
     protected void onCreate(Bundle state) {
         boolean ready = false;
         try {
-            unpack("arcade", getFilesDir().toPath());
+            installAssets();
             ready = true;
         } catch (IOException error) {
             Log.e(TAG, "Error al preparar los archivos de Arcade Kong.", error);
@@ -83,33 +83,17 @@ public final class ArcadeActivity extends SDLActivity {
         }
     }
 
-    private void unpack(String source, Path destination) throws IOException {
-        String[] entries = getAssets().list(source);
-        if (entries == null || entries.length == 0) {
-            throw new IOException("No se encontraron los recursos en " + source);
-        }
-        for (String entry : entries) {
-            String path = source + "/" + entry;
-            Path target = destination.resolve(entry);
-            String[] children = getAssets().list(path);
-            if (children != null && children.length > 0) {
-                Files.createDirectories(target);
-                unpack(path, target);
-            } else {
-                try (InputStream stream = getAssets().open(path)) {
-                    replace(target, stream);
-                }
+    private void installAssets() throws IOException {
+        SharedPreferences cache = getSharedPreferences("bundled_assets", MODE_PRIVATE);
+        Map<String, ?> previous = cache.getAll();
+        Map<String, String> installed = BundledAssets.install(new File(getApplicationInfo().sourceDir),
+                getFilesDir().toPath().resolve("assets"), previous);
+        if (!installed.equals(previous)) {
+            SharedPreferences.Editor editor = cache.edit().clear();
+            for (Map.Entry<String, String> asset : installed.entrySet()) {
+                editor.putString(asset.getKey(), asset.getValue());
             }
-        }
-    }
-
-    private static void replace(Path target, InputStream stream) throws IOException {
-        Path temp = Files.createTempFile(target.getParent(), ".arcade-", ".tmp");
-        try {
-            Files.copy(stream, temp, StandardCopyOption.REPLACE_EXISTING);
-            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temp);
+            editor.apply();
         }
     }
 
@@ -146,7 +130,7 @@ public final class ArcadeActivity extends SDLActivity {
                             : "La ROM no coincide con la revisión compatible.";
                 } else {
                     try (InputStream rom = new ByteArrayInputStream(data)) {
-                        replace(new File(getFilesDir(), "game.nes").toPath(), rom);
+                        BundledAssets.replace(new File(getFilesDir(), "game.nes").toPath(), rom);
                     }
                     notice = english ? "ROM loaded. Choose 1 player or 2 players."
                             : "ROM cargada. Elige 1 jugador o 2 jugadores.";
