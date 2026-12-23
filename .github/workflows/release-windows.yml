@@ -1,0 +1,82 @@
+name: Release Windows x64 v0.3.0
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-windows.yml'
+      - 'CMakeLists.txt'
+      - 'README.md'
+      - 'assets/**'
+      - 'cmake/**'
+      - 'patches/**'
+      - 'src/**'
+      - 'tools/crear_zip.ps1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - name: Prepare pinned build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path deps -Force | Out-Null
+          git clone --recurse-submodules https://github.com/mstan/nesrecomp.git deps/nesrecomp
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo clonar NESRecomp.' }
+          git -C deps/nesrecomp checkout --detach 5a2eddeecc646e9325bef53f3c711e119423f99c
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo fijar NESRecomp a la revisión esperada.' }
+          git -C deps/nesrecomp submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudieron actualizar los submódulos de NESRecomp.' }
+          git clone https://github.com/RetroPortingToolKit/recomp-ui.git deps/recomp-ui
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo clonar recomp-ui.' }
+          git -C deps/recomp-ui checkout --detach 7c635c6b366a6e0d5d3c913a7fce6ec04dd9f256
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo fijar recomp-ui a la revisión esperada.' }
+
+      - name: Configure and build Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B build -G 'Visual Studio 17 2022' -A x64 `
+            -DNESRECOMP_ROOT="$pwd/deps/nesrecomp" `
+            -DKONG_RECOMP_UI_ROOT="$pwd/deps/recomp-ui"
+          if ($LASTEXITCODE -ne 0) { throw 'Falló la configuración de CMake.' }
+          cmake --build build --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'Falló la compilación para Windows x64.' }
+
+      - name: Package and verify portable ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = ./tools/crear_zip.ps1 `
+            -ReleaseDirectory "$pwd/build/Release" `
+            -OutputDirectory "$pwd/build/dist" `
+            -NesRecompRoot "$pwd/deps/nesrecomp" `
+            -RecompUiRoot "$pwd/deps/recomp-ui" `
+            -Version 0.3.0
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo crear el portable de Windows.' }
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'No se encontró el ZIP portable.' }
+          $checksum = $zip + '.sha256'
+          if (!(Test-Path -LiteralPath $checksum -PathType Leaf)) { throw 'Falta el archivo SHA-256.' }
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "checksum=$checksum" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v0.3.0
+          name: Arcade Kong Recomp v0.3.0 para Windows x64
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.checksum }}

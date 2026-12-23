@@ -5,6 +5,7 @@
 
 enum { PATH_CAPACITY = 1024 };
 static bool active;
+static wchar_t portable_root[PATH_CAPACITY];
 
 static bool join_path(wchar_t out[PATH_CAPACITY], const wchar_t *directory, const wchar_t *name)
 {
@@ -66,30 +67,41 @@ static bool migrate_matching(const wchar_t *from, const wchar_t *to, const wchar
     return success;
 }
 
-static bool migrate(const wchar_t *legacy, const wchar_t *data)
+static bool migrate_source(const wchar_t *source, const wchar_t *data,
+                           const wchar_t *music, const wchar_t *saves)
 {
-    wchar_t marker[PATH_CAPACITY], old_music[PATH_CAPACITY], music[PATH_CAPACITY];
-    wchar_t old_saves[PATH_CAPACITY], saves[PATH_CAPACITY];
-    if (!join_path(marker, data, L".migracion-1") ||
-        !join_path(music, data, L"Music") || !ensure_directory(music) ||
-        !join_path(saves, data, L"saves") || !ensure_directory(saves)) return false;
-
-    // A completed migration must not restore files the player later removes.
-    const DWORD attributes = GetFileAttributesW(marker);
-    if (attributes != INVALID_FILE_ATTRIBUTES) return !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    wchar_t old_music[PATH_CAPACITY], old_saves[PATH_CAPACITY];
 
     const wchar_t *files[] = {
         L"config.ini", L"launcher-window.ini", L"rom.cfg", L"kong-record.dat", L"keybinds.ini"
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
-        if (!migrate_file(legacy, data, files[i])) return false;
+        if (!migrate_file(source, data, files[i])) return false;
 
-    if (!join_path(old_music, legacy, L"Music") || !migrate_file(old_music, music, L"stage1.m4a") ||
-        !join_path(old_saves, legacy, L"saves") || !migrate_matching(old_saves, saves, L"*.cycstate") ||
-        !migrate_matching(legacy, data, L"cyc_shot_*.png")) return false;
+    if (!join_path(old_music, source, L"Music") || !migrate_file(old_music, music, L"stage1.m4a") ||
+        !join_path(old_saves, source, L"saves") || !migrate_matching(old_saves, saves, L"*.cycstate") ||
+        !migrate_matching(source, data, L"cyc_shot_*.png")) return false;
+    return true;
+}
+
+static bool migrate(const wchar_t *root, const wchar_t *data)
+{
+    wchar_t marker[PATH_CAPACITY], old_data[PATH_CAPACITY], music[PATH_CAPACITY], saves[PATH_CAPACITY];
+    if (!join_path(marker, data, L".migracion-v0.3") ||
+        !join_path(music, data, L"Music") || !ensure_directory(music) ||
+        !join_path(saves, data, L"saves") || !ensure_directory(saves) ||
+        !join_path(old_data, root, L"Datos")) return false;
+
+    // A completed migration must not restore files the player later removes.
+    const DWORD attributes = GetFileAttributesW(marker);
+    if (attributes != INVALID_FILE_ATTRIBUTES) return !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+
+    // Prefer the previous Datos directory, then recover any older files stored at the root.
+    if (!migrate_source(old_data, data, music, saves) ||
+        !migrate_source(root, data, music, saves)) return false;
 
     HANDLE done = CreateFileW(marker, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                              OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
     if (done == INVALID_HANDLE_VALUE) return false;
     CloseHandle(done);
     return true;
@@ -97,21 +109,32 @@ static bool migrate(const wchar_t *legacy, const wchar_t *data)
 
 bool kong_portable_data_enter(void)
 {
-    wchar_t legacy[PATH_CAPACITY], data[PATH_CAPACITY];
-    const DWORD length = GetModuleFileNameW(NULL, legacy, PATH_CAPACITY);
+    wchar_t root[PATH_CAPACITY], data[PATH_CAPACITY], rom[PATH_CAPACITY];
+    const DWORD length = GetModuleFileNameW(NULL, root, PATH_CAPACITY);
     if (!length || length >= PATH_CAPACITY) return false;
-    wchar_t *name = wcsrchr(legacy, L'\\');
+    wchar_t *name = wcsrchr(root, L'\\');
     if (!name) return false;
     *name = L'\0';
-    // Packaged engines live in Bin, alongside the assets and SDL library.
-    name = wcsrchr(legacy, L'\\');
-    if (name && _wcsicmp(name + 1, L"Bin") == 0) *name = L'\0';
-    active = join_path(data, legacy, L"Datos") && ensure_directory(data) &&
-             migrate(legacy, data) && SetCurrentDirectoryW(data);
+    // Packaged engines live in assets; older packages kept them in Bin.
+    name = wcsrchr(root, L'\\');
+    if (name && (_wcsicmp(name + 1, L"assets") == 0 || _wcsicmp(name + 1, L"Bin") == 0))
+        *name = L'\0';
+    if (wcsncpy_s(portable_root, PATH_CAPACITY, root, _TRUNCATE) != 0) return false;
+    active = join_path(data, root, L"data") && ensure_directory(data) &&
+             join_path(rom, root, L"rom") && ensure_directory(rom) &&
+             migrate(root, data) && SetCurrentDirectoryW(data);
     return active;
 }
 
 bool kong_portable_data_active(void)
 {
     return active;
+}
+
+bool kong_portable_rom_file(wchar_t *out, size_t capacity)
+{
+    wchar_t directory[PATH_CAPACITY];
+    if (!out || capacity < PATH_CAPACITY || !portable_root[0] ||
+        !join_path(directory, portable_root, L"rom")) return false;
+    return join_path(out, directory, L"Donkey Kong.nes");
 }

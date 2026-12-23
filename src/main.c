@@ -55,6 +55,32 @@ static bool supported_rom(const char *path)
     return read_supported_rom(path, image);
 }
 
+static bool utf8_from_wide(const wchar_t *wide, char path[PATH_CAPACITY])
+{
+    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
+                               path, PATH_CAPACITY, NULL, NULL) != 0;
+}
+
+static bool save_rom_in_portable_folder(const wchar_t *selected)
+{
+    char source[PATH_CAPACITY], destination_utf8[PATH_CAPACITY];
+    wchar_t destination[PATH_CAPACITY];
+    if (!utf8_from_wide(selected, source) || !supported_rom(source)) return false;
+    if (!kong_portable_rom_file(destination, PATH_CAPACITY)) {
+        strcpy(rom_path, source);
+        return true;
+    }
+    if (!utf8_from_wide(destination, destination_utf8)) return false;
+    if (!supported_rom(destination_utf8) && _wcsicmp(selected, destination) != 0) {
+        SetFileAttributesW(destination, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(destination);
+        if (!CopyFileW(selected, destination, TRUE) || !supported_rom(destination_utf8)) return false;
+    }
+    if (!supported_rom(destination_utf8)) return false;
+    strcpy(rom_path, destination_utf8);
+    return true;
+}
+
 bool arcade_menu_load_title_rom(void)
 {
     unsigned char image[ROM_BYTES];
@@ -118,13 +144,19 @@ int arcade_menu_action(int action)
     dialog.lpstrFile = selection;
     dialog.nMaxFile = SDL_arraysize(selection);
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    wchar_t initial_directory[PATH_CAPACITY];
+    if (kong_portable_rom_file(initial_directory, PATH_CAPACITY)) {
+        wchar_t *last_separator = wcsrchr(initial_directory, L'\\');
+        if (last_separator) {
+            *last_separator = L'\0';
+            dialog.lpstrInitialDir = initial_directory;
+        }
+    }
     if (!GetOpenFileNameW(&dialog)) return CommDlgExtendedError() ? -1 : -3;
 
     char path[PATH_CAPACITY];
-    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, selection, -1,
-                             path, sizeof(path), NULL, NULL) || !supported_rom(path))
-        return -2;
-    strcpy(rom_path, path);
+    if (!utf8_from_wide(selection, path) || !supported_rom(path)) return -2;
+    if (!save_rom_in_portable_folder(selection)) return -1;
     remember_rom();
     arcade_title_audio_restart();
     return 1;
@@ -140,7 +172,7 @@ int main(int argc, char **argv)
     int first = 2;
     if (integrated_menu && argc > first && argv[first][0] != '-') {
         const char *path = argv[first++];
-        // Resolve a relative ROM before the normal launcher enters Datos.
+        // Resolve a relative ROM before the normal launcher enters data.
         if (first == argc) {
             const DWORD length = GetFullPathNameA(path, sizeof(rom_path), rom_path, NULL);
             if (!length || length >= sizeof(rom_path)) return 2;
@@ -152,7 +184,7 @@ int main(int argc, char **argv)
     }
     // CLI options can supply paths relative to the caller's working directory.
     if (integrated_menu && argc <= first && !kong_portable_data_enter())
-        fprintf(stderr, "[arcade datos] No se pudo preparar Datos. Se usará la ubicación anterior.\n");
+        fprintf(stderr, "[arcade data] No se pudo preparar la carpeta de datos. Se usará la ubicación anterior.\n");
     const char *config = cyc_settings_default_path();
     for (int i = 1; i + 1 < argc; ++i)
         if (!strcmp(argv[i], "--config")) config = argv[i + 1];

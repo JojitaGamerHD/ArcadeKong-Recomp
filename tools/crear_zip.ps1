@@ -2,7 +2,8 @@ param(
     [string]$ReleaseDirectory,
     [string]$OutputDirectory,
     [string]$NesRecompRoot,
-    [string]$RecompUiRoot
+    [string]$RecompUiRoot,
+    [string]$Version = '0.3.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,20 +12,26 @@ if (!$ReleaseDirectory) { $ReleaseDirectory = Join-Path $repo 'build/Release' }
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo 'build/dist' }
 if (!$NesRecompRoot) { $NesRecompRoot = Join-Path $repo 'deps/nesrecomp' }
 if (!$RecompUiRoot) { $RecompUiRoot = Join-Path $repo 'deps/recomp-ui' }
+if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$') {
+    throw 'La versión debe usar SemVer, por ejemplo 0.3.0.'
+}
 $out = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $stage = (New-Item -ItemType Directory -Path (Join-Path $out ('stage-' + [guid]::NewGuid()))).FullName
-$portable = (New-Item -ItemType Directory -Path (Join-Path $stage 'ArcadeKong-Recomp')).FullName
-$zip = Join-Path $out 'ArcadeKong-Recomp-Windows-x64.zip'
+$packageName = "ArcadeKong-Recomp-v$Version"
+$portable = (New-Item -ItemType Directory -Path (Join-Path $stage $packageName)).FullName
+$zip = Join-Path $out "$packageName-Windows-x64.zip"
 
 try {
-    $bin = (New-Item -ItemType Directory -Path (Join-Path $portable 'Bin')).FullName
-    $docs = (New-Item -ItemType Directory -Path (Join-Path $bin 'Documentacion')).FullName
+    $assets = (New-Item -ItemType Directory -Path (Join-Path $portable 'assets')).FullName
+    $docs = (New-Item -ItemType Directory -Path (Join-Path $assets 'Documentacion')).FullName
+    $rom = (New-Item -ItemType Directory -Path (Join-Path $portable 'rom')).FullName
+    $data = (New-Item -ItemType Directory -Path (Join-Path $portable 'data')).FullName
     Copy-Item -LiteralPath (Join-Path $ReleaseDirectory 'KongPortable.exe') -Destination (Join-Path $portable 'ArcadeKongRecomp.exe')
-    foreach ($name in @('ArcadeKongRecomp.exe', 'SDL2.dll', 'assets')) {
-        Copy-Item -LiteralPath (Join-Path $ReleaseDirectory $name) -Destination $bin -Recurse
-    }
+    Copy-Item -LiteralPath (Join-Path $ReleaseDirectory 'ArcadeKongRecomp.exe') -Destination (Join-Path $assets 'ArcadeKongEngine.exe')
+    Copy-Item -LiteralPath (Join-Path $ReleaseDirectory 'SDL2.dll') -Destination $assets
+    Copy-Item -LiteralPath (Join-Path $ReleaseDirectory 'assets') -Destination $assets -Recurse
     Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination $docs
-    $licenses = (New-Item -ItemType Directory -Path (Join-Path $bin 'Licencias')).FullName
+    $licenses = (New-Item -ItemType Directory -Path (Join-Path $assets 'Licencias')).FullName
     $licenseFiles = @{
         'NESRecomp.txt' = (Join-Path $NesRecompRoot 'LICENSE')
         'recomp-ui.txt' = (Join-Path $RecompUiRoot 'LICENSE')
@@ -34,6 +41,13 @@ try {
     }
     foreach ($entry in $licenseFiles.GetEnumerator()) {
         Copy-Item -LiteralPath $entry.Value -Destination (Join-Path $licenses $entry.Key)
+    }
+    Set-Content -LiteralPath (Join-Path $rom 'LEEME.txt') -Encoding utf8 -Value 'Puedes guardar aquí tu ROM compatible. También puedes seleccionarla desde el menú Cargar ROM.'
+    Set-Content -LiteralPath (Join-Path $data 'LEEME.txt') -Encoding utf8 -Value 'Aquí se guardan tus ajustes, récords, capturas y partidas. Conserva esta carpeta al actualizar.'
+    $rootNames = @((Get-ChildItem -LiteralPath $portable | ForEach-Object Name) | Sort-Object)
+    $expectedRootNames = @('ArcadeKongRecomp.exe', 'assets', 'data', 'rom') | Sort-Object
+    if (($rootNames -join '|') -cne ($expectedRootNames -join '|')) {
+        throw 'El portable debe mostrar solo el ejecutable principal y las carpetas assets, rom y data.'
     }
     $privateFiles = @(Get-ChildItem -LiteralPath $portable -File -Recurse |
         Where-Object { $_.Extension -match '^\.(nes|fds|m4a|ini|raw)$' -or $_.Name -eq 'rom.cfg' })

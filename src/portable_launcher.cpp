@@ -10,7 +10,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR arguments, int)
     if (!length || length >= path.size()) return 1;
     path.resize(length);
     path.resize(path.find_last_of(L'\\') + 1);
-    path += L"Bin\\" PORTABLE_HOST;
+    path += L"assets\\" PORTABLE_HOST;
     std::wstring command = L"\"" + path + L"\"";
     if (*arguments) command += std::wstring(L" ") + arguments;
 
@@ -19,7 +19,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR arguments, int)
     PROCESS_INFORMATION child{};
     if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE, 0,
                         nullptr, nullptr, &startup, &child)) {
-        MessageBoxW(nullptr, L"No se pudo abrir el juego. Extrae el ZIP completo junto a la carpeta Bin.",
+        MessageBoxW(nullptr, L"No se pudo abrir el juego. Extrae el ZIP completo junto a la carpeta assets.",
                     PORTABLE_HOST, MB_OK | MB_ICONERROR);
         return 1;
     }

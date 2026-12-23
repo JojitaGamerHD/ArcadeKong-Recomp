@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(ArcadeKongRecomp LANGUAGES C CXX)
+project(ArcadeKongRecomp VERSION 0.3.0 LANGUAGES C CXX)
 
 if(ANDROID)
     set(SDL_SOURCE "" CACHE PATH "SDL2 sources including the Android Java bootstrap")
@@ -57,7 +57,7 @@ else()
     set(host ArcadeKongRecomp)
     add_executable(KongPortable WIN32 src/portable_launcher.cpp)
     target_compile_features(KongPortable PRIVATE cxx_std_17)
-    target_compile_definitions(KongPortable PRIVATE PORTABLE_HOST=L"ArcadeKongRecomp.exe")
+    target_compile_definitions(KongPortable PRIVATE PORTABLE_HOST=L"ArcadeKongEngine.exe")
     add_executable(${host} WIN32 src/main.c src/music.cpp src/portable_data.c src/utf8.manifest)
     add_dependencies(${host} KongPortable)
     target_compile_definitions(${host} PRIVATE
