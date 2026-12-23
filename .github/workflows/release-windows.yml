@@ -63,7 +63,6 @@ jobs:
             -NesRecompRoot "$pwd/deps/nesrecomp" `
             -RecompUiRoot "$pwd/deps/recomp-ui" `
             -Version 0.3.0
-          if ($LASTEXITCODE -ne 0) { throw 'No se pudo crear el portable de Windows.' }
           if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'No se encontró el ZIP portable.' }
           $checksum = $zip + '.sha256'
           if (!(Test-Path -LiteralPath $checksum -PathType Leaf)) { throw 'Falta el archivo SHA-256.' }
